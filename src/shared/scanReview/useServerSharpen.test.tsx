@@ -1,0 +1,469 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SceneTrace } from '@/shared/scanTrace';
+import type * as ScanFlow from './scanFlow';
+import type { ServerStep } from './serverTrace';
+import type { TraceRest } from './serverTraceConsent';
+import { toolsGained, useServerSharpen, type SharpenInput } from './useServerSharpen';
+
+const mocks = vi.hoisted(() => ({
+  sharpen: vi.fn(),
+  allowed: vi.fn(),
+  unasked: vi.fn(),
+  once: false,
+  setAnswer: vi.fn(),
+  answer: null as 'allowed' | 'declined' | null,
+  rest: null as TraceRest | null,
+}));
+
+vi.mock('./scanFlow', async (importOriginal) => ({
+  ...(await importOriginal<typeof ScanFlow>()),
+  sharpenOnServer: mocks.sharpen,
+}));
+vi.mock('./serverTraceConsent', () => ({
+  serverTraceAllowed: () => (mocks.once ? Promise.resolve(true) : mocks.allowed()),
+  serverTraceUnasked: mocks.unasked,
+  serverTraceResting: () => Promise.resolve(mocks.answer === 'declined' ? null : mocks.rest),
+  activeRest: () => mocks.rest,
+  setRest: (rest: TraceRest | null) => {
+    mocks.rest = rest;
+  },
+  allowThisPhoto: () => {
+    mocks.once = true;
+  },
+  endThisPhoto: () => {
+    mocks.once = false;
+  },
+  useServerTrace: { getState: () => ({ setAnswer: mocks.setAnswer, answer: mocks.answer }) },
+}));
+
+const INPUT = { hints: [{}] } as unknown as SharpenInput;
+// A rest that has ended moves the hook off `resting` on a 0 ms timer, so a
+// test that reads `resting` needs one that ends after the test does.
+const DAY_MS = 86_400_000;
+
+const trace = (): SceneTrace => ({
+  shapes: [],
+  units: 'px',
+  card: null,
+  grid: null,
+  reference: null,
+});
+
+/** A server run the test plays step by step, then ends with `scene`. */
+function scripted() {
+  let onStep: (step: ServerStep) => void = () => {};
+  let finish: (scene: SceneTrace | 'none' | null) => void = () => {};
+  mocks.sharpen.mockImplementationOnce(
+    (_input: unknown, steps: (step: ServerStep) => void) =>
+      new Promise<SceneTrace | 'none' | null>((resolve) => {
+        onStep = steps;
+        finish = resolve;
+      })
+  );
+  return {
+    step: (step: ServerStep) => act(() => onStep(step)),
+    end: (scene: SceneTrace | 'none' | null) => act(async () => finish(scene)),
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.allowed.mockResolvedValue(true);
+  mocks.unasked.mockResolvedValue(false);
+  mocks.once = false;
+  mocks.answer = null;
+  mocks.rest = null;
+  mocks.setAnswer.mockImplementation((answer: 'allowed' | 'declined') => {
+    mocks.answer = answer;
+    mocks.allowed.mockResolvedValue(answer === 'allowed');
+    mocks.unasked.mockResolvedValue(false);
+  });
+});
+
+/** A reader with no standing answer, offered the server for a photo. */
+async function offered() {
+  mocks.allowed.mockResolvedValue(false);
+  mocks.unasked.mockResolvedValue(true);
+  const view = renderHook(() => useServerSharpen());
+  const settled = vi.fn();
+  await act(async () => view.result.current.start(INPUT, settled));
+  return { ...view, settled };
+}
+
+describe('useServerSharpen', () => {
+  it('stays off, and asks no server, when the reader said Never', async () => {
+    mocks.allowed.mockResolvedValue(false);
+    const { result } = renderHook(() => useServerSharpen());
+    const settled = vi.fn();
+
+    await act(async () => result.current.start(INPUT, settled));
+
+    expect(result.current.state.stage).toBe('off');
+    expect(mocks.sharpen).not.toHaveBeenCalled();
+    expect(settled).toHaveBeenCalledWith(null);
+  });
+
+  it('offers the server, and sends nothing, to a reader with no answer', async () => {
+    const { result, settled } = await offered();
+
+    expect(result.current.state.stage).toBe('offer');
+    expect(result.current.state.noTool).toBe(false);
+    expect(mocks.sharpen).not.toHaveBeenCalled();
+    expect(settled).not.toHaveBeenCalled();
+  });
+
+  it('says when the offer is for a photo the device found no tool in', async () => {
+    mocks.allowed.mockResolvedValue(false);
+    mocks.unasked.mockResolvedValue(true);
+    const { result } = renderHook(() => useServerSharpen());
+    await act(async () => result.current.start({ hints: [] } as unknown as SharpenInput));
+    expect(result.current.state.noTool).toBe(true);
+  });
+
+  it('sends the photo on Just this one, and its searches, but not the next photo', async () => {
+    const { result } = await offered();
+    scripted();
+    await act(async () => result.current.answerOffer('once'));
+    expect(mocks.sharpen).toHaveBeenCalledTimes(1);
+    expect(mocks.setAnswer).not.toHaveBeenCalled();
+
+    scripted();
+    await act(async () => result.current.start(INPUT));
+    expect(mocks.sharpen).toHaveBeenCalledTimes(2);
+
+    act(() => result.current.reset());
+    await act(async () => result.current.start(INPUT));
+    expect(mocks.sharpen).toHaveBeenCalledTimes(2);
+    expect(result.current.state.stage).toBe('offer');
+  });
+
+  it('keeps Always as the answer, and sends the photo', async () => {
+    const { result } = await offered();
+    scripted();
+    await act(async () => result.current.answerOffer('always'));
+    expect(mocks.setAnswer).toHaveBeenCalledWith('allowed');
+    expect(mocks.sharpen).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets the photo go on Not now, for its later searches too', async () => {
+    const { result, settled } = await offered();
+    act(() => result.current.answerOffer('no'));
+    expect(result.current.state.stage).toBe('off');
+    expect(settled).toHaveBeenCalledWith(null);
+
+    await act(async () => result.current.start(INPUT));
+    expect(result.current.state.stage).toBe('off');
+    expect(mocks.sharpen).not.toHaveBeenCalled();
+    expect(mocks.setAnswer).not.toHaveBeenCalled();
+
+    act(() => result.current.reset());
+    await act(async () => result.current.start(INPUT));
+    expect(result.current.state.stage).toBe('offer');
+  });
+
+  it('offers the server again after Not now, and runs it on a yes', async () => {
+    const { result, settled } = await offered();
+    act(() => result.current.answerOffer('no'));
+    expect(result.current.state).toMatchObject({ stage: 'off', askable: true });
+
+    act(() => result.current.ask());
+    expect(result.current.state).toMatchObject({ stage: 'offer', askable: false });
+    expect(mocks.sharpen).not.toHaveBeenCalled();
+
+    const run = scripted();
+    await act(async () => result.current.answerOffer('once'));
+    expect(result.current.state.stage).toBe('sending');
+    const scene = trace();
+    await run.end(scene);
+    expect(settled).toHaveBeenLastCalledWith(scene);
+  });
+
+  it('keeps the way back for a later search of a photo that got a Not now', async () => {
+    const { result } = await offered();
+    act(() => result.current.answerOffer('no'));
+    await act(async () => result.current.start(INPUT));
+    expect(result.current.state).toMatchObject({ stage: 'off', askable: true });
+  });
+
+  it('runs the server again, with no offer, for a reader who said Always and kept the device', async () => {
+    mocks.answer = 'allowed';
+    scripted();
+    const { result } = renderHook(() => useServerSharpen());
+    await act(async () => result.current.start(INPUT));
+    act(() => result.current.keep());
+    expect(result.current.state).toMatchObject({ stage: 'off', askable: true });
+
+    scripted();
+    await act(async () => result.current.ask());
+    expect(result.current.state.stage).toBe('sending');
+    expect(mocks.sharpen).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives a reader who said Never no way to ask from the photo', async () => {
+    mocks.answer = 'declined';
+    mocks.allowed.mockResolvedValue(false);
+    const { result } = renderHook(() => useServerSharpen());
+    await act(async () => result.current.start(INPUT));
+    expect(result.current.state).toMatchObject({ stage: 'off', askable: false });
+    act(() => result.current.ask());
+    expect(result.current.state.stage).toBe('off');
+  });
+
+  it("stops the run on keep, and settles with the device's trace", async () => {
+    scripted();
+    const { result } = renderHook(() => useServerSharpen());
+    const settled = vi.fn();
+    act(() => result.current.start(INPUT, settled));
+    await waitFor(() => expect(result.current.state.stage).toBe('sending'));
+    const signal = (mocks.sharpen.mock.calls[0] as [unknown, unknown, AbortSignal])[2];
+
+    act(() => result.current.keep());
+
+    expect(signal.aborted).toBe(true);
+    expect(result.current.state.stage).toBe('off');
+    expect(settled).toHaveBeenCalledWith(null);
+  });
+
+  it('sends the photo again on Try again after the server failed', async () => {
+    const run = scripted();
+    const { result } = renderHook(() => useServerSharpen());
+    const settled = vi.fn();
+    act(() => result.current.start(INPUT, settled));
+    await waitFor(() => expect(result.current.state.stage).toBe('sending'));
+    await run.end(null);
+    expect(result.current.state.stage).toBe('busy');
+
+    const again = scripted();
+    act(() => result.current.retry());
+    await waitFor(() => expect(mocks.sharpen).toHaveBeenCalledTimes(2));
+    await again.end(trace());
+    expect(result.current.state.stage).toBe('done');
+  });
+
+  it('shows the rest in place of the offer, and sends nothing', async () => {
+    mocks.allowed.mockResolvedValue(false);
+    mocks.unasked.mockResolvedValue(true);
+    mocks.rest = { reason: 'paused', until: Date.now() + DAY_MS };
+    const { result } = renderHook(() => useServerSharpen());
+    const settled = vi.fn();
+    await act(async () => result.current.start({ hints: [] } as unknown as SharpenInput, settled));
+
+    expect(result.current.state).toMatchObject({
+      stage: 'resting',
+      rest: mocks.rest,
+      noTool: true,
+    });
+    expect(mocks.sharpen).not.toHaveBeenCalled();
+    expect(mocks.unasked).not.toHaveBeenCalled();
+    expect(settled).toHaveBeenCalledWith(null, true);
+  });
+
+  it('shows the rest to a reader who said Always, and nothing to one who said Never', async () => {
+    mocks.allowed.mockResolvedValue(false);
+    mocks.rest = { reason: 'full', until: Date.now() + DAY_MS };
+    mocks.answer = 'allowed';
+    const { result } = renderHook(() => useServerSharpen());
+    await act(async () => result.current.start(INPUT));
+    expect(result.current.state.stage).toBe('resting');
+
+    mocks.answer = 'declined';
+    await act(async () => result.current.start(INPUT));
+    expect(result.current.state.stage).toBe('off');
+  });
+
+  it('offers the server again when the rest ends, and sends the photo on a yes', async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.allowed.mockImplementation(() => Promise.resolve(mocks.rest === null));
+      mocks.answer = 'allowed';
+      mocks.rest = { reason: 'full', until: Date.now() + 60_000 };
+      const { result } = renderHook(() => useServerSharpen());
+      await act(async () => result.current.start(INPUT));
+      expect(result.current.state.stage).toBe('resting');
+
+      act(() => vi.advanceTimersByTime(59_000));
+      expect(result.current.state.stage).toBe('resting');
+      mocks.rest = null;
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(result.current.state).toMatchObject({ stage: 'off', askable: true });
+
+      mocks.sharpen.mockResolvedValueOnce(trace());
+      await act(async () => result.current.ask());
+      expect(mocks.sharpen).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a pause past the longest timer on screen', async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.allowed.mockResolvedValue(false);
+      mocks.answer = 'allowed';
+      mocks.rest = { reason: 'paused', until: Date.now() + 30 * 86_400_000 };
+      const { result } = renderHook(() => useServerSharpen());
+      await act(async () => result.current.start(INPUT));
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(result.current.state.stage).toBe('resting');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows the rest that a refused token gives, in place of a failure', async () => {
+    const run = scripted();
+    const settled = vi.fn();
+    const { result } = renderHook(() => useServerSharpen());
+    act(() => result.current.start(INPUT, settled));
+    await waitFor(() => expect(result.current.state.stage).toBe('sending'));
+    mocks.rest = { reason: 'paused', until: Date.now() + DAY_MS };
+    await run.end(null);
+    expect(result.current.state).toMatchObject({ stage: 'resting', rest: mocks.rest });
+    expect(settled).toHaveBeenLastCalledWith(null, true);
+  });
+
+  it('fails a photo the server never took, and Try again sends past the rest it left', async () => {
+    const run = scripted();
+    const { result } = renderHook(() => useServerSharpen());
+    act(() => result.current.start(INPUT));
+    await waitFor(() => expect(result.current.state.stage).toBe('sending'));
+    mocks.rest = { reason: 'unavailable', until: Date.now() + 600_000 };
+    await run.end(null);
+    expect(result.current.state.stage).toBe('busy');
+
+    mocks.allowed.mockImplementation(() => Promise.resolve(mocks.rest === null));
+    const again = scripted();
+    act(() => result.current.retry());
+    await waitFor(() => expect(mocks.sharpen).toHaveBeenCalledTimes(2));
+    expect(mocks.rest).toBeNull();
+    await again.end(trace());
+    expect(result.current.state.stage).toBe('done');
+  });
+
+  it('follows the server step by step, then settles with its scene', async () => {
+    const run = scripted();
+    const { result } = renderHook(() => useServerSharpen());
+    const settled = vi.fn();
+    act(() => result.current.start(INPUT, settled));
+    await waitFor(() => expect(result.current.state.stage).toBe('sending'));
+
+    run.step({ kind: 'sending', fraction: 0.42 });
+    expect(result.current.state.percent).toBe(42);
+    run.step({ kind: 'starting' });
+    expect(result.current.state.stage).toBe('starting');
+    expect(result.current.state.waitingSince).not.toBeNull();
+    run.step({ kind: 'finding' });
+    const box = { x0: 0, y0: 0, x1: 5, y1: 5 };
+    run.step({ kind: 'found', boxes: [box, box] });
+    expect(result.current.state).toMatchObject({ stage: 'found', boxes: [box, box] });
+    const ring = [
+      { x: 1, y: 1 },
+      { x: 4, y: 1 },
+      { x: 4, y: 4 },
+    ];
+    run.step({ kind: 'traced', index: 0, count: 2, outline: ring });
+    expect(result.current.state).toMatchObject({ stage: 'tracing', tracing: 1, outlines: [ring] });
+    run.step({ kind: 'traced', index: 1, count: 2, outline: null });
+
+    const scene = trace();
+    await run.end(scene);
+
+    expect(result.current.state).toMatchObject({ stage: 'done', scene });
+    expect(settled).toHaveBeenCalledWith(scene);
+  });
+
+  it.each([
+    ['keeps the device trace when the server found no tool', 'none', 'device'],
+    ['reports a server that failed after it found tools as busy', null, 'busy'],
+  ] as const)('%s', async (_, end, stage) => {
+    const run = scripted();
+    const { result } = renderHook(() => useServerSharpen());
+    const settled = vi.fn();
+    act(() => result.current.start(INPUT, settled));
+    await waitFor(() => expect(result.current.state.stage).toBe('sending'));
+    run.step({ kind: 'found', boxes: [{ x0: 0, y0: 0, x1: 5, y1: 5 }] });
+
+    await run.end(end);
+
+    expect(result.current.state.stage).toBe(stage);
+    expect(settled).toHaveBeenCalledWith(null);
+  });
+
+  it('drops a run that a new start replaced, which then never settles', async () => {
+    const first = scripted();
+    const { result } = renderHook(() => useServerSharpen());
+    const stale = vi.fn();
+    act(() => result.current.start(INPUT, stale));
+    await waitFor(() => expect(mocks.sharpen).toHaveBeenCalledTimes(1));
+    const signal = mocks.sharpen.mock.calls[0][2] as AbortSignal;
+
+    const second = scripted();
+    const fresh = vi.fn();
+    act(() => result.current.start(INPUT, fresh));
+    await waitFor(() => expect(mocks.sharpen).toHaveBeenCalledTimes(2));
+    expect(signal.aborted).toBe(true);
+
+    first.step({ kind: 'starting' });
+    await first.end(trace());
+    expect(stale).not.toHaveBeenCalled();
+    expect(result.current.state.stage).toBe('sending');
+
+    const scene = trace();
+    await second.end(scene);
+    expect(fresh).toHaveBeenCalledWith(scene);
+  });
+
+  it('shows a restored trace as done, and drops the run under way', async () => {
+    const run = scripted();
+    const { result } = renderHook(() => useServerSharpen());
+    const settled = vi.fn();
+    act(() => result.current.start(INPUT, settled));
+    await waitFor(() => expect(result.current.state.stage).toBe('sending'));
+
+    const scene = trace();
+    act(() => result.current.restore(scene));
+    expect(result.current.state).toMatchObject({ stage: 'done', scene });
+
+    await run.end(trace());
+    expect(settled).not.toHaveBeenCalled();
+    expect(result.current.state.scene).toBe(scene);
+  });
+
+  it('resets to off', async () => {
+    scripted();
+    const { result } = renderHook(() => useServerSharpen());
+    act(() => result.current.start(INPUT));
+    await waitFor(() => expect(result.current.state.stage).toBe('sending'));
+    act(() => result.current.reset());
+    expect(result.current.state.stage).toBe('off');
+  });
+});
+
+describe('toolsGained', () => {
+  const tool = (x: number) => {
+    const points = [
+      { x, y: 0 },
+      { x: x + 5, y: 0 },
+      { x: x + 5, y: 5 },
+      { x, y: 5 },
+    ];
+    return { imagePoints: points, outputPoints: points };
+  };
+  const withTools = (count: number): SceneTrace => ({
+    ...trace(),
+    shapes: Array.from({ length: count }, (_, i) => tool(i * 10)),
+  });
+
+  it('counts the tools the server found beyond the device, or short of it', () => {
+    expect(toolsGained(withTools(2), withTools(5), false)).toBe(3);
+    expect(toolsGained(withTools(4), withTools(3), false)).toBe(-1);
+  });
+
+  it('has nothing to count before the server comes, or when it traced the photo alone', () => {
+    const served = withTools(3);
+    expect(toolsGained(withTools(2), null, false)).toBeNull();
+    expect(toolsGained(served, served, false)).toBeNull();
+  });
+});

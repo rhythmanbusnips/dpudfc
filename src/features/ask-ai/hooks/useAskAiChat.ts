@@ -1,0 +1,208 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { useEffect, useSyncExternalStore } from 'react';
+import type { PreparedCall } from '@/agent/client/session';
+import { useHistoryStore } from '@/core/cqrs/undo/historyStore';
+import type { HistoryEntry } from '@/core/cqrs/undo/historyStore';
+import { useSettingsStore } from '@/core/store/settings';
+import type { AskAiAdapter } from '../adapter';
+import { useCurrentLocale, useTranslation } from '@/i18n';
+import { useMutations } from '@/shared/contexts';
+import { chatSnapshot, photoGone, setChatBridge, subscribeChat } from '../utils/askAiChat';
+import type { ChatSnapshot } from '../utils/askAiChat';
+import { useAskAiDecisions } from '../store/askAiDecisions';
+import { useAskAiPrefs } from '../store/askAiPrefs';
+import {
+  applyChange,
+  newestPhoto,
+  openLayout,
+  prepareCalls,
+  toolToOpen,
+} from '../utils/browserCalls';
+import type { AskAiMode } from '../utils/askAiMode';
+import { applyBaseplateCall, isBaseplateCall } from '../utils/baseplateCalls';
+import { applyAppearanceCall, isAppearanceCall } from '../utils/appearanceCalls';
+import { isDesignCall } from '../utils/designCalls';
+import { applyRenameCall, isRenameCall } from '../utils/renameCalls';
+import { isExportCall } from '../utils/exportCalls';
+import type { OpenExportData } from '@/agent/contract/openExport';
+import type { ProposeDesignChangesData } from '@/agent/contract';
+import type { ChangeCallData } from '../utils/browserCalls';
+import { previewChanges } from '../utils/changePreview';
+import { decisionRows } from '../utils/decisionRows';
+
+/** The chat as it is now. Each change gives a new snapshot. */
+export function useAskAiChat(): ChatSnapshot {
+  return useSyncExternalStore(subscribeChat, chatSnapshot);
+}
+
+/** Puts a tool on screen, and resolves with its adapter once the tool holds its work. Null when it cannot. */
+export type OpenTool = (tool: AskAiMode) => Promise<AskAiAdapter | null>;
+
+/** Starts before an apply. The result gives the undo step that the apply made, if it made one. */
+function watchUndoStep(): () => HistoryEntry | undefined {
+  const before = useHistoryStore.getState().past.at(-1);
+  return () => {
+    const newest = useHistoryStore.getState().past.at(-1);
+    return newest === before ? undefined : newest;
+  };
+}
+
+/**
+ * Gives the chat what it needs from the app: the reader's language and
+ * analytics switch, the stores for reads, and the mutations for Apply. A
+ * request that arrives after the panel closes still finds the last bridge.
+ */
+export function useChatBridge(
+  adapter: AskAiAdapter | null = null,
+  mode?: AskAiMode,
+  openTool?: OpenTool
+): void {
+  const t = useTranslation();
+  const locale = useCurrentLocale();
+  const mutations = useMutations();
+  // The hint with each question reads the tool's code, which may load apart.
+  useEffect(() => {
+    void adapter?.ready?.();
+  }, [adapter]);
+  useEffect(() => {
+    setChatBridge({
+      settings: () => ({
+        analytics: useSettingsStore.getState().settings.analyticsEnabled,
+        locale,
+      }),
+      onScreen: () => adapter?.onScreen?.(),
+      prepareCalls: async (calls, signal) => {
+        // A change shows and applies only in its own tool, so the app goes there
+        // first, and that tool's own code prepares the card.
+        const changed = toolToOpen(calls);
+        const elsewhere = changed !== null && mode !== undefined && changed !== mode;
+        const here = (elsewhere ? await openTool?.(changed).catch(() => null) : null) ?? adapter;
+        // A read of the open design waits for the designer's code, which may load late,
+        // and a read of the tool that the reader asked from waits for that tool's code.
+        await Promise.all([here?.ready?.(), adapter?.ready?.()]);
+        const tool = here?.loaded?.() ?? here;
+        return prepareCalls(
+          calls,
+          t,
+          // A read in the same request is of the tool that the reader asked from.
+          () => adapter?.openDesign() ?? null,
+          tool?.prepareChange === undefined
+            ? undefined
+            : (call) => tool.prepareChange?.(call) ?? Promise.resolve(null),
+          () => {
+            const { earlier, exchanges } = chatSnapshot();
+            return newestPhoto([...earlier, ...exchanges]);
+          },
+          photoGone,
+          tool?.loadLayoutCheck?.bind(tool),
+          tool?.checkChange,
+          () => adapter?.baseplateScreen?.() ?? null,
+          () => adapter?.layoutScreen?.() ?? null,
+          signal,
+          adapter?.seeLayout?.bind(adapter)
+        );
+      },
+      apply: async (call: PreparedCall, signal: AbortSignal) => {
+        if (isDesignCall(call)) {
+          await adapter?.ready?.();
+          const tool = adapter?.loaded?.() ?? adapter;
+          if (tool?.applyChange === undefined) throw new Error('The bin designer is not open.');
+          const rows = decisionRows(call, t);
+          const result = (await tool.applyChange(call, mutations)) as ProposeDesignChangesData;
+          if (result.outcome !== 'applied') return result;
+          useAskAiPrefs.getState().markApplied();
+          useAskAiDecisions.getState().record(call.id, {
+            outcome: 'applied',
+            summary: call.title,
+            tool: 'design',
+            created: result.created,
+            ...(rows ? { rows } : {}),
+          });
+          // Before the wait, so the Applied row and its Undo show while the result waits for the build.
+          const build = await tool.appliedBuild?.(call, signal);
+          return build === undefined ? result : { ...result, build };
+        }
+        if (isExportCall(call)) {
+          await adapter?.ready?.();
+          const tool = adapter?.loaded?.() ?? adapter;
+          if (tool?.applyChange === undefined) throw new Error('The bin designer is not open.');
+          const result = (await tool.applyChange(call, mutations, signal)) as OpenExportData;
+          if (result.outcome === 'opened') {
+            useAskAiDecisions
+              .getState()
+              .record(call.id, { outcome: 'applied', summary: call.title, tool: 'export' });
+          }
+          return result;
+        }
+        if (isAppearanceCall(call)) {
+          const result = applyAppearanceCall(call);
+          if (result.outcome === 'applied') {
+            useAskAiPrefs.getState().markApplied();
+            useAskAiDecisions
+              .getState()
+              .record(call.id, { outcome: 'applied', summary: call.title, tool: 'appearance' });
+          }
+          return result;
+        }
+        if (isRenameCall(call)) {
+          const result = await applyRenameCall(call, mutations);
+          if (result.outcome === 'applied') {
+            useAskAiPrefs.getState().markApplied();
+            useAskAiDecisions
+              .getState()
+              .record(call.id, { outcome: 'applied', summary: call.title, tool: 'rename' });
+          }
+          return result;
+        }
+        if (isBaseplateCall(call)) {
+          await adapter?.ready?.();
+          const tool = adapter?.loaded?.() ?? adapter;
+          const rows = decisionRows(call, t);
+          const madeStep = watchUndoStep();
+          const result = await applyBaseplateCall(call, mutations, tool?.checkChange);
+          if (result.outcome === 'applied') {
+            useAskAiPrefs.getState().markApplied();
+            useAskAiDecisions
+              .getState()
+              .record(
+                call.id,
+                { outcome: 'applied', summary: call.title, ...(rows ? { rows } : {}) },
+                madeStep()
+              );
+          }
+          return result;
+        }
+        // The map of the layout after the set, taken before it applies, for the row that stays.
+        const preview = previewChanges(
+          openLayout(),
+          (call.data as ChangeCallData | null)?.input,
+          t,
+          locale
+        );
+        // Before the write: ghosts that saw the applied layout would run the set on it again.
+        adapter?.clearPreview?.();
+        const madeStep = watchUndoStep();
+        const result = await applyChange(call, mutations);
+        if (result.outcome === 'applied') {
+          useAskAiPrefs.getState().markApplied();
+          useAskAiDecisions.getState().record(
+            call.id,
+            {
+              outcome: 'applied',
+              summary: call.title,
+              ...(preview.kind === 'preview' ? { grid: preview.grid, bins: preview.bins } : {}),
+            },
+            madeStep()
+          );
+        }
+        return result;
+      },
+      declinedLabel: (call) =>
+        isExportCall(call)
+          ? t('askAi.step.notOpened')
+          : call.kind === 'change'
+            ? t('askAi.step.notApplied')
+            : t('askAi.step.notShared'),
+    });
+  }, [t, locale, mutations, adapter, mode, openTool]);
+}

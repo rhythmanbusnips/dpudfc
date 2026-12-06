@@ -1,0 +1,35 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+/**
+ * Rename a library entry. Captures `previousName` for undo. Truncates
+ * inside handle() so the event records the value that actually lands.
+ */
+
+import { ok } from '@/core/result';
+import { CONSTRAINTS } from '@/core/constants';
+import { layoutId as toLayoutId } from '@/core/types';
+import { defineCommand } from '../../defineCommand';
+import { libraryRenameEntrySchema } from '@/core/cqrs/validation/librarySchemas';
+
+export const renameEntry = defineCommand({
+  type: 'library.renameEntry',
+  aggregate: 'library',
+  aggregateId: () => 'library',
+  payload: libraryRenameEntrySchema,
+  emitted: 'library.entryRenamed',
+  schemaVersion: 1,
+  middleware: { undoCapture: false, validate: true, analytics: true },
+  handle: (payload, ctx) => {
+    const layoutId = toLayoutId(payload.layoutId);
+    const entry = ctx.aggregate.entries.find((e) => e.id === layoutId);
+    const previousName = entry?.name ?? '';
+    const name = payload.name.slice(0, CONSTRAINTS.NAME_MAX_LENGTH);
+    return ok({
+      value: undefined,
+      event: { payload: { layoutId, name, previousName } },
+    });
+  },
+  apply: (event, draft) => {
+    const entry = draft.entries.find((e) => e.id === event.payload.layoutId);
+    if (entry) entry.name = event.payload.name;
+  },
+});

@@ -1,0 +1,508 @@
+import type { Locator, Page } from '@playwright/test';
+import { test, expect, getSidebar, waitForAppReady } from '../fixtures';
+
+// This lives in e2e because the faults are geometric: jsdom performs no
+// layout, so a unit test cannot see a control that spills out of its row.
+//
+// KNOWN_LAYOUT_FAULTS is a ratchet. A listed fault that no longer occurs fails
+// too, so a fix must delete its entry. Adding an entry loosens the guard.
+
+const KNOWN_LAYOUT_FAULTS: readonly string[] = [];
+
+const VIEWS = ['scroll', 'rail'] as const;
+const WIDTHS = [280, 480] as const;
+
+const VIEW_MODE_KEY = 'gridfinity-designer-view-mode-v1';
+const PANEL_WIDTH_KEY = 'gridfinity-designer-panel-width';
+
+// Focus rings and badge offsets sit a few px outside their parent on purpose.
+const SPILL_TOLERANCE_PX = 8;
+const SHORT_LABEL_MAX_WORDS = 4;
+
+const SWITCHES = [
+  'Stacking lip',
+  'Lid',
+  'Lid text',
+  'Label tabs',
+  'Wall text',
+  'Label slots',
+  'Floor text',
+  'Multi-color',
+  'Drainage holes',
+  'Handles',
+  'Pull tab',
+  'Wall cutouts',
+  'Finger scoop',
+  'Interior fillet',
+  'Magnet holes',
+  'Lightweight floor',
+];
+
+const TEXT_BY_NAME: readonly (readonly [string, string])[] = [
+  ['Front wall text', 'M3 SOCKET SCREWS'],
+  ['Back wall text', 'Spares'],
+  ['Floor text to print', 'Drill bits'],
+];
+
+const TEXT_BY_PLACEHOLDER: readonly (readonly [string, string])[] = [
+  ['e.g. Cables', 'Fuses'],
+  ['e.g. SCREWS', 'Bolts'],
+];
+
+test.use({
+  viewport: { width: 1440, height: 1000 },
+  contextOptions: { reducedMotion: 'reduce' },
+  launchOptions: { args: ['--use-gl=angle'] },
+});
+
+function panel(page: Page) {
+  return page.locator('aside', { has: page.getByPlaceholder(/^Search settings/) });
+}
+
+async function enableSwitches(page: Page): Promise<void> {
+  // Two passes: turning one feature on reveals switches nested inside it.
+  for (let pass = 0; pass < 2; pass++) {
+    for (const name of SWITCHES) {
+      const toggle = panel(page).getByRole('switch', { name, exact: true }).first();
+      if (!(await toggle.isVisible())) continue;
+      if ((await toggle.getAttribute('aria-checked')) !== 'false') continue;
+      if (await toggle.isDisabled()) continue;
+      await toggle.click();
+    }
+  }
+}
+
+async function fillCaptions(page: Page): Promise<void> {
+  const fields = [
+    ...TEXT_BY_NAME.map(
+      ([name, value]) =>
+        [panel(page).getByRole('textbox', { name, exact: true }).first(), value] as const
+    ),
+    ...TEXT_BY_PLACEHOLDER.map(
+      ([placeholder, value]) =>
+        [panel(page).getByPlaceholder(placeholder, { exact: true }).first(), value] as const
+    ),
+  ];
+  for (const [field, value] of fields) {
+    if (!(await field.isVisible())) continue;
+    if ((await field.inputValue()) === value) continue;
+    await field.fill(value);
+    await field.press('Tab');
+  }
+}
+
+async function expandDisclosures(page: Page): Promise<void> {
+  const root = panel(page);
+  for (let pass = 0; pass < 4; pass++) {
+    const opened = await root.evaluate((aside) => {
+      const closed = [...aside.querySelectorAll('button[aria-expanded="false"]')].filter(
+        (button) =>
+          !button.hasAttribute('aria-haspopup') &&
+          button.parentElement?.nextElementSibling?.getAttribute('role') === 'region'
+      ) as HTMLButtonElement[];
+      for (const button of closed) button.click();
+      return closed.length;
+    });
+    if (opened === 0) return;
+    await page.waitForTimeout(300);
+  }
+}
+
+async function settle(page: Page): Promise<void> {
+  await page.keyboard.press('Escape');
+  await page.mouse.move(1400, 500);
+  await page.waitForTimeout(300);
+}
+
+async function measureFaults(root: Locator, prefix: string, group: string): Promise<string[]> {
+  return root.evaluate(
+    (aside, { prefix, group, spill, maxWords }) => {
+      const box = aside.getBoundingClientRect();
+      const faults = new Set<string>();
+      const visible = (el: Element) =>
+        el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+      const where = (el: Element) => {
+        const target = el.closest('[data-help-target]')?.getAttribute('data-help-target');
+        return target ? `[${target}] ` : '';
+      };
+      const labelOf = (el: Element) => {
+        const text = (el as HTMLElement).innerText?.replace(/\s+/g, ' ').trim();
+        if (text) return text.slice(0, 40);
+        const named = el.getAttribute('aria-label') ? el : el.querySelector('[aria-label]');
+        return named?.getAttribute('aria-label') ?? el.tagName.toLowerCase();
+      };
+
+      for (const el of aside.querySelectorAll('*')) {
+        if (!visible(el)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) continue;
+        const style = getComputedStyle(el);
+        if (style.position === 'fixed' || el.closest('[role="tooltip"]')) continue;
+        // The resize handle straddles the panel edge by design.
+        if (el.closest('[role="separator"]')) continue;
+
+        if (
+          (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+          el.scrollWidth > el.clientWidth + 1
+        ) {
+          faults.add(`${prefix} h-scroll ${where(el)}"${group}"`);
+        }
+
+        if (rect.right > box.right + 1 || rect.left < box.left - 1) {
+          faults.add(`${prefix} outside ${where(el)}"${labelOf(el)}"`);
+          continue;
+        }
+
+        const parent = el.parentElement;
+        if (parent && parent !== aside && getComputedStyle(parent).overflowX === 'visible') {
+          const outer = parent.getBoundingClientRect();
+          if (
+            outer.width > 0 &&
+            (rect.right > outer.right + spill || rect.left < outer.left - spill)
+          ) {
+            faults.add(`${prefix} spill ${where(el)}"${labelOf(el)}"`);
+          }
+        }
+
+        const clips =
+          style.overflowX === 'hidden' ||
+          style.overflowX === 'clip' ||
+          style.textOverflow === 'ellipsis';
+        if (clips && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1) {
+          faults.add(`${prefix} clipped ${where(el)}"${labelOf(el)}"`);
+        }
+
+        const role = el.getAttribute('role');
+        if (['BUTTON', 'LABEL'].includes(el.tagName) || role === 'radio' || role === 'tab') {
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            const text = node.textContent?.trim() ?? '';
+            if (!text || !node.parentElement || !visible(node.parentElement)) continue;
+            if (text.split(/\s+/).length > maxWords) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const lineTops: number[] = [];
+            for (const line of range.getClientRects()) {
+              if (line.width > 0 && !lineTops.some((top) => Math.abs(top - line.top) < 4)) {
+                lineTops.push(line.top);
+              }
+            }
+            if (lineTops.length > 1)
+              faults.add(`${prefix} wraps ${where(el)}"${text.slice(0, 40)}"`);
+          }
+        }
+      }
+      return [...faults];
+    },
+    { prefix, group, spill: SPILL_TOLERANCE_PX, maxWords: SHORT_LABEL_MAX_WORDS }
+  );
+}
+
+async function seedStorage(
+  page: Page,
+  entries: readonly (readonly [string, string])[]
+): Promise<void> {
+  await page.addInitScript((pairs) => {
+    try {
+      for (const [key, value] of pairs) localStorage.setItem(key, value);
+    } catch {
+      return;
+    }
+  }, entries);
+}
+
+async function openDesigner(page: Page, view: string, width: number): Promise<void> {
+  await seedStorage(page, [
+    [VIEW_MODE_KEY, view],
+    [PANEL_WIDTH_KEY, String(width)],
+  ]);
+  await page.goto('/designer');
+  // The production build serves a prerendered panel first, then swaps in the
+  // app behind a full-page spinner. Only the live app mounts the 3D canvas.
+  await expect(page.locator('canvas').first()).toBeVisible({ timeout: 120_000 });
+  await expect(page.getByPlaceholder(/^Search settings/)).toBeVisible({ timeout: 60_000 });
+  await page.evaluate(() => document.fonts.ready);
+  await settle(page);
+  await expect
+    .poll(async () => Math.round((await panel(page).boundingBox())?.width ?? 0), {
+      timeout: 30_000,
+    })
+    .toBe(width);
+}
+
+interface GroupStep {
+  name: string;
+  open: () => Promise<void>;
+}
+
+async function groupSteps(page: Page, view: string): Promise<GroupStep[]> {
+  if (view === 'scroll') return [{ name: 'all groups', open: async () => {} }];
+  const tabs = page.getByRole('tablist', { name: 'Panel sections' }).getByRole('tab');
+  const steps: GroupStep[] = [];
+  for (const tab of await tabs.all()) {
+    if (await tab.isDisabled()) continue;
+    const name = await tab.evaluate((el) => {
+      const labelledBy = el.getAttribute('aria-labelledby');
+      const byId = labelledBy ? document.getElementById(labelledBy)?.textContent : null;
+      return (el.getAttribute('aria-label') ?? byId ?? (el as HTMLElement).innerText).trim();
+    });
+    steps.push({
+      name,
+      open: async () => {
+        await tab.click();
+        await page.waitForTimeout(300);
+      },
+    });
+  }
+  return steps;
+}
+
+test.describe('Bin designer panel layout', () => {
+  for (const view of VIEWS) {
+    for (const width of WIDTHS) {
+      const prefix = `${view}@${width}`;
+
+      test(`${view} view at ${width} px`, async ({ page }) => {
+        test.setTimeout(240_000);
+        await openDesigner(page, view, width);
+        const steps = await groupSteps(page, view);
+
+        // Features turned on in a later group can add controls to an earlier
+        // one, so every group is set up before any group is measured.
+        for (const { open } of steps) {
+          await open();
+          await enableSwitches(page);
+          await fillCaptions(page);
+          await enableSwitches(page);
+        }
+
+        const found = new Set<string>();
+        for (const { name, open } of steps) {
+          await open();
+          await expandDisclosures(page);
+          await settle(page);
+          for (const fault of await measureFaults(panel(page), prefix, name)) found.add(fault);
+        }
+
+        expectKnownFaults(prefix, found);
+      });
+    }
+  }
+});
+
+function expectKnownFaults(prefix: string, found: ReadonlySet<string>): void {
+  const known = KNOWN_LAYOUT_FAULTS.filter((fault) => fault.startsWith(`${prefix} `));
+  expect({
+    unexpected: [...found].filter((fault) => !known.includes(fault)).sort(),
+    fixedButStillListed: known.filter((fault) => !found.has(fault)),
+  }).toEqual({ unexpected: [], fixedButStillListed: [] });
+}
+
+const BASEPLATE_PANEL_WIDTH_KEY = 'gridfinity-baseplate-panel-width';
+const BASEPLATE_WIDTHS = [288, 420] as const;
+
+function baseplatePanel(page: Page): Locator {
+  return page.locator('aside', { has: page.locator('[data-help-target="bp-reset"]') });
+}
+
+async function openBaseplate(page: Page, width: number): Promise<void> {
+  await seedStorage(page, [[BASEPLATE_PANEL_WIDTH_KEY, String(width)]]);
+  await page.goto('/baseplate');
+  await expect(page.locator('canvas').first()).toBeVisible({ timeout: 60_000 });
+  await expect(
+    baseplatePanel(page).getByRole('spinbutton', { name: 'Width (u)', exact: true })
+  ).toBeVisible({ timeout: 30_000 });
+  await page.evaluate(() => document.fonts.ready);
+  await settle(page);
+  await expect
+    .poll(async () => Math.round((await baseplatePanel(page).boundingBox())?.width ?? 0), {
+      timeout: 15_000,
+    })
+    .toBe(width);
+}
+
+async function expandGroups(root: Locator, page: Page): Promise<void> {
+  for (let pass = 0; pass < 4; pass++) {
+    const opened = await root.evaluate((aside) => {
+      const closed = [
+        ...aside.querySelectorAll('button[aria-expanded="false"][aria-controls]'),
+      ].filter((button) => {
+        const id = button.getAttribute('aria-controls');
+        return id !== null && document.getElementById(id)?.getAttribute('role') === 'region';
+      }) as HTMLButtonElement[];
+      for (const button of closed) button.click();
+      return closed.length;
+    });
+    if (opened === 0) return;
+    await page.waitForTimeout(300);
+  }
+}
+
+const ACTION_TIMEOUT_MS = 15_000;
+
+async function setGridSize(root: Locator, name: string, value: number): Promise<void> {
+  const field = root.getByRole('spinbutton', { name, exact: true });
+  await field.fill(String(value), { timeout: ACTION_TIMEOUT_MS });
+  await field.press('Enter', { timeout: ACTION_TIMEOUT_MS });
+}
+
+async function selectPrusa(root: Locator): Promise<void> {
+  await test.step('select Prusa MK4S', async () => {
+    const picker = root.locator('#bp-printerPreset');
+    await picker.fill('MK4S', { timeout: ACTION_TIMEOUT_MS });
+    // The listbox is portaled outside the panel.
+    await root
+      .page()
+      .getByRole('option', { name: /^Prusa MK4S/ })
+      .click({ timeout: ACTION_TIMEOUT_MS });
+    await expect(picker).toHaveValue('Prusa MK4S', { timeout: ACTION_TIMEOUT_MS });
+  });
+}
+
+async function measureState(
+  root: Locator,
+  page: Page,
+  prefix: string,
+  state: string,
+  found: Set<string>
+): Promise<void> {
+  await test.step(`measure ${state}`, async () => {
+    await expandGroups(root, page);
+    await settle(page);
+    for (const fault of await measureFaults(root, prefix, state)) found.add(fault);
+  });
+}
+
+test.describe('Baseplate panel layout', () => {
+  for (const width of BASEPLATE_WIDTHS) {
+    test(`baseplate panel at ${width} px`, async ({ page }) => {
+      test.setTimeout(120_000);
+      const prefix = `baseplate@${width}`;
+      await test.step('open /baseplate', () => openBaseplate(page, width));
+      const root = baseplatePanel(page);
+      const found = new Set<string>();
+
+      await measureState(root, page, prefix, 'all groups', found);
+      await selectPrusa(root);
+      await measureState(root, page, prefix, 'Prusa MK4S', found);
+
+      expectKnownFaults(prefix, found);
+    });
+
+    test(`baseplate custom split at ${width} px`, async ({ page }) => {
+      test.setTimeout(120_000);
+      const prefix = `baseplate-split@${width}`;
+      await test.step('open /baseplate', () => openBaseplate(page, width));
+      const root = baseplatePanel(page);
+      const found = new Set<string>();
+
+      await selectPrusa(root);
+      await test.step('make a plate wider than the bed', async () => {
+        const sync = root.getByRole('switch', { name: 'Sync with layout', exact: true });
+        await sync.click({ timeout: ACTION_TIMEOUT_MS });
+        await expect(sync).toHaveAttribute('aria-checked', 'false', {
+          timeout: ACTION_TIMEOUT_MS,
+        });
+        await expect(root.getByRole('spinbutton', { name: 'Width (u)', exact: true })).toBeEnabled({
+          timeout: ACTION_TIMEOUT_MS,
+        });
+        await setGridSize(root, 'Width (u)', 7);
+        await setGridSize(root, 'Depth (u)', 4);
+      });
+      await test.step('draw a custom split', async () => {
+        const seam = root
+          .getByRole('button', { name: /^Vertical split at column/, pressed: false })
+          .first();
+        await expect(seam).toBeVisible({ timeout: ACTION_TIMEOUT_MS });
+        await seam.click({ timeout: ACTION_TIMEOUT_MS });
+        await expect(
+          root.getByRole('button', { name: 'Reset to automatic', exact: true })
+        ).toBeVisible({ timeout: ACTION_TIMEOUT_MS });
+      });
+      await measureState(root, page, prefix, 'custom split', found);
+
+      expectKnownFaults(prefix, found);
+    });
+  }
+});
+
+// A classic (non-overlay) scrollbar, as on Windows, takes this much of a panel.
+const SCROLLBAR_PX = 15;
+
+async function expectSizeEditorFits(page: Page, editor: Locator, fields: number): Promise<void> {
+  // `settle` presses Escape, which closes this editor.
+  await page.waitForTimeout(300);
+  await expect(page.getByText('Something went wrong')).toHaveCount(0);
+  await expect(editor.getByRole('spinbutton')).toHaveCount(fields);
+  await expect(editor.getByRole('radio')).toHaveCount(3);
+
+  const layout = await editor.evaluate((group) => {
+    const row = group.parentElement?.getBoundingClientRect();
+    if (!row) throw new Error('the size editor has no row');
+    const tops = (selector: string): number =>
+      new Set(
+        [...group.querySelectorAll(selector)].map((el) =>
+          Math.round(el.getBoundingClientRect().top)
+        )
+      ).size;
+    const boxes = [...group.querySelectorAll('input, [role="radio"]')].map((el) =>
+      el.getBoundingClientRect()
+    );
+    const spill = Math.max(...boxes.flatMap((box) => [row.left - box.left, box.right - row.right]));
+    return {
+      fieldRows: tops('input'),
+      unitRows: tops('[role="radio"]'),
+      spill: Math.max(0, Math.round(spill)),
+    };
+  });
+  expect(layout).toEqual({ fieldRows: 1, unitRows: 1, spill: 0 });
+}
+
+test.describe('Size editor layout', () => {
+  for (const inset of [0, SCROLLBAR_PX]) {
+    test(`baseplate dimensions edit opens without a render loop, ${inset} px scrollbar`, async ({
+      page,
+    }) => {
+      await openBaseplate(page, BASEPLATE_WIDTHS[0]);
+      const root = baseplatePanel(page);
+      await root.evaluate((aside, px) => {
+        aside.style.paddingRight = `${px}px`;
+      }, inset);
+      await root.getByRole('button', { name: /^Edit baseplate dimensions / }).click();
+      await expectSizeEditorFits(
+        page,
+        root.getByRole('group', { name: 'Edit baseplate dimensions', exact: true }),
+        2
+      );
+    });
+
+    test(`measured drawer edit opens without a render loop, ${inset} px scrollbar`, async ({
+      page,
+    }) => {
+      await page.goto('/');
+      await waitForAppReady(page);
+      const sidebar = getSidebar(page);
+      await sidebar.evaluate((aside, px) => {
+        aside.style.paddingRight = `${px}px`;
+      }, inset);
+      await sidebar.getByRole('button', { name: /measured size/ }).click();
+      await expectSizeEditorFits(
+        page,
+        sidebar.getByRole('group', { name: 'Edit measured drawer dimensions', exact: true }),
+        3
+      );
+
+      // A saved size adds a clear button to the row.
+      const measuredWidth = sidebar.getByRole('spinbutton', { name: /^Measured width/ });
+      await measuredWidth.fill('430');
+      await measuredWidth.press('Enter');
+      await expect(sidebar.getByRole('button', { name: 'Clear measurement' })).toBeVisible();
+      await sidebar.getByRole('button', { name: /^Edit measured drawer dimensions / }).click();
+      await expectSizeEditorFits(
+        page,
+        sidebar.getByRole('group', { name: 'Edit measured drawer dimensions', exact: true }),
+        3
+      );
+    });
+  }
+});

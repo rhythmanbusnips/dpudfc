@@ -1,0 +1,391 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { describe, expect, it } from 'vitest';
+import en from '@/i18n/locales/en';
+import { SETTINGS_CATALOG } from '@/agent/contract';
+import type { SettingsCatalogEntry } from '@/agent/contract';
+import { baseplateRows, catalogRows, designRows, labsWarnings } from './settingRows';
+
+const t = (key: string): string => en[key] ?? key;
+
+describe('baseplateRows', () => {
+  it('groups the changed settings by kind, with the panel labels and plain values', () => {
+    const groups = baseplateRows(
+      [
+        { path: 'magnetHoles', from: false, to: true },
+        { path: 'paddingLeft', from: 0, to: 5 },
+        { path: 'screwHoles.diameter', from: undefined, to: 4 },
+        { path: 'mysteryKey', from: 'a', to: 'b' },
+      ],
+      t
+    );
+    expect(groups.map((group) => group.group)).toEqual(['padding', 'magnets', 'screws', 'plate']);
+    expect(groups[0].rows[0]).toEqual({
+      path: 'paddingLeft',
+      label: 'Left',
+      from: '0',
+      to: '5',
+    });
+    expect(groups[1].rows[0]).toMatchObject({ label: 'Magnet holes', from: 'Off', to: 'On' });
+    expect(groups[2].rows[0]).toMatchObject({ from: 'Default', to: '4' });
+    expect(groups[3].rows[0]).toMatchObject({ label: 'Mystery key' });
+  });
+
+  it('names a setting that the panel does not label in plain words, with no raw key', () => {
+    const labels = baseplateRows(
+      [
+        { path: 'screwHoles.enabled', from: false, to: true },
+        { path: 'screwHoles.headStyle', from: 'flat', to: 'countersink' },
+        { path: 'splitOverride', from: undefined, to: { cols: 2, rows: 1 } },
+        { path: 'cornerRadii.0', from: 0, to: 4 },
+      ],
+      t
+    ).flatMap((group) => group.rows.map((row) => row.label));
+    expect(labels).toEqual([
+      'Screw holes',
+      'Screw holes › head style',
+      'Split override',
+      'Corner radii › 0',
+    ]);
+  });
+
+  it("labels the grid shift with its steppers' labels, in the shape group", () => {
+    const groups = baseplateRows(
+      [
+        { path: 'gridShiftX', from: 0, to: -4 },
+        { path: 'gridShiftY', from: 2, to: 0 },
+      ],
+      t
+    );
+    expect(groups).toEqual([
+      {
+        group: 'shape',
+        label: en['askAi.setting.group.shape'],
+        rows: [
+          {
+            path: 'gridShiftX',
+            label: en['drawerShape.gridAlignment.shiftX'],
+            from: '0',
+            to: '-4',
+          },
+          { path: 'gridShiftY', label: en['drawerShape.gridAlignment.shiftY'], from: '2', to: '0' },
+        ],
+      },
+    ]);
+  });
+});
+
+describe('catalogRows', () => {
+  const highContrast: SettingsCatalogEntry = {
+    path: 'highContrast',
+    kind: 'boolean',
+    tab: 'accessibility',
+    label: 'settings.highContrast',
+    previewable: false,
+  };
+
+  it('groups the settings by Settings tab, in the dialog order, with their own labels', () => {
+    const groups = catalogRows(
+      [
+        { path: 'highContrast', from: false, to: true },
+        { path: 'uiDensity', from: 'default', to: 'compact' },
+        { path: 'previewBackground', from: 'theme', to: '#34363b' },
+      ],
+      t,
+      [...SETTINGS_CATALOG, highContrast]
+    );
+    expect(groups).toEqual([
+      {
+        group: 'appearance',
+        label: 'Appearance',
+        rows: [
+          { path: 'uiDensity', label: 'UI density', from: 'Default', to: 'Compact' },
+          {
+            path: 'previewBackground',
+            label: '3D preview background',
+            from: 'Theme default',
+            to: 'Charcoal',
+          },
+        ],
+      },
+      {
+        group: 'accessibility',
+        label: 'Accessibility',
+        rows: [{ path: 'highContrast', label: 'High contrast', from: 'Off', to: 'On' }],
+      },
+    ]);
+  });
+
+  it('shows the SpaceMouse settings under General, by the labels of their controls', () => {
+    const groups = catalogRows(
+      [
+        { path: 'spaceMouse.sensitivity', from: 1, to: 0.5 },
+        { path: 'spaceMouse.invert.zoom', from: false, to: true },
+      ],
+      t
+    );
+    expect(groups).toEqual([
+      {
+        group: 'general',
+        label: 'General',
+        rows: [
+          {
+            path: 'spaceMouse.sensitivity',
+            label: 'SpaceMouse › Sensitivity',
+            from: '1',
+            to: '0.5',
+          },
+          {
+            path: 'spaceMouse.invert.zoom',
+            label: 'SpaceMouse › Invert axes › Zoom',
+            from: 'Off',
+            to: 'On',
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('shows the measure unit and the start tool under General, with their own words', () => {
+    const groups = catalogRows(
+      [
+        { path: 'measureUnit', from: 'mm', to: 'in' },
+        { path: 'startIn', from: 'last', to: 'designer' },
+      ],
+      t
+    );
+    expect(groups).toEqual([
+      {
+        group: 'general',
+        label: 'General',
+        rows: [
+          { path: 'measureUnit', label: 'Measure in', from: 'Millimeters', to: 'Inches' },
+          { path: 'startIn', label: 'Start in', from: 'Where I left off', to: 'Bins' },
+        ],
+      },
+    ]);
+  });
+
+  it('shows the language under General by the name that the General tab shows', () => {
+    expect(catalogRows([{ path: 'locale', from: 'auto', to: 'de' }], t)).toEqual([
+      {
+        group: 'general',
+        label: 'General',
+        rows: [
+          { path: 'locale', label: 'Language', from: 'Auto (browser default)', to: 'Deutsch' },
+        ],
+      },
+    ]);
+    expect(catalogRows([{ path: 'locale', from: 'ja', to: 'pt-BR' }], t)[0].rows[0]).toMatchObject({
+      from: '日本語',
+      to: 'Português (Brasil)',
+    });
+  });
+
+  it('lists the print settings under Print & material, with the labels of the Print tab', () => {
+    const groups = catalogRows(
+      [
+        { path: 'printSettings.currency', from: null, to: 'GBP' },
+        { path: 'printSettings.filamentCostPerKg', from: null, to: 22 },
+        { path: 'splitMode', from: 'equal', to: 'gridLines' },
+      ],
+      t
+    );
+    expect(groups).toEqual([
+      {
+        group: 'print',
+        label: 'Print & material',
+        rows: [
+          { path: 'printSettings.currency', label: 'Currency', from: 'Default', to: 'GBP' },
+          {
+            path: 'printSettings.filamentCostPerKg',
+            label: 'Filament cost',
+            from: 'Default',
+            to: '22',
+          },
+          {
+            path: 'splitMode',
+            label: 'Cut oversized bins',
+            from: 'Equal pieces',
+            to: 'Along grid lines',
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('labels every catalog setting with a key that the locale holds', () => {
+    for (const entry of SETTINGS_CATALOG as readonly SettingsCatalogEntry[]) {
+      if (entry.kind === 'labsFeature') continue;
+      expect(t(entry.label)).not.toBe(entry.label);
+      if (entry.kind === 'number' && entry.unset !== undefined) {
+        expect(t(entry.unset.label)).not.toBe(entry.unset.label);
+      }
+    }
+  });
+
+  it('lists the print bed defaults under Defaults, with a square bed in words', () => {
+    expect(
+      catalogRows(
+        [
+          { path: 'defaultPrintBedSize', from: 256, to: 300 },
+          { path: 'defaultPrintBedDepth', from: 220, to: undefined },
+        ],
+        t
+      )
+    ).toEqual([
+      {
+        group: 'defaults',
+        label: 'Layout defaults',
+        rows: [
+          { path: 'defaultPrintBedSize', label: 'Print bed width', from: '256', to: '300' },
+          {
+            path: 'defaultPrintBedDepth',
+            label: 'Print bed depth',
+            from: '220',
+            to: 'Same as width',
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('shows half-grid mode under the layout editor, after the Settings tabs, with its switch label', () => {
+    const groups = catalogRows(
+      [
+        { path: 'halfGridMode', from: false, to: true },
+        { path: 'theme', from: 'dark', to: 'light' },
+      ],
+      t
+    );
+    expect(groups.map((group) => group.group)).toEqual(['appearance', 'layout']);
+    expect(groups[1]).toEqual({
+      group: 'layout',
+      label: 'Layout',
+      rows: [{ path: 'halfGridMode', label: 'Half-grid mode', from: 'Off', to: 'On' }],
+    });
+  });
+
+  it("shows each Labs switch under Labs, with its feature card's name", () => {
+    const groups = catalogRows(
+      [
+        { path: 'labs.places', from: false, to: true },
+        { path: 'labs.sliding_tray', from: true, to: false },
+        { path: 'labs.show_generation_perf', from: false, to: true },
+      ],
+      t
+    );
+    expect(groups).toEqual([
+      {
+        group: 'labs',
+        label: 'Labs',
+        rows: [
+          { path: 'labs.places', label: 'Find What Your Bins Hold', from: 'Off', to: 'On' },
+          { path: 'labs.sliding_tray', label: 'Sliding Tray', from: 'On', to: 'Off' },
+          {
+            path: 'labs.show_generation_perf',
+            label: 'Generation Performance Overlay',
+            from: 'Off',
+            to: 'On',
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('warns as the Labs tab does when the changes turn on a risky feature', () => {
+    const warnings = labsWarnings(
+      [
+        { path: 'labs.sliding_tray', from: false, to: true },
+        { path: 'labs.places', from: false, to: true },
+        { path: 'theme', from: 'dark', to: 'light' },
+      ],
+      t
+    );
+    expect(warnings).toEqual([
+      {
+        path: 'labs.sliding_tray',
+        name: 'Sliding Tray',
+        warning: expect.stringContaining('the printed fit is unverified'),
+      },
+    ]);
+    expect(labsWarnings([{ path: 'labs.sliding_tray', from: true, to: false }], t)).toEqual([]);
+  });
+
+  it('words every value of each enum setting with a key that the locale holds', () => {
+    for (const entry of SETTINGS_CATALOG) {
+      if (entry.kind !== 'enum') continue;
+      for (const value of entry.values) {
+        const [row] = catalogRows([{ path: entry.path, from: value, to: value }], t)[0].rows;
+        expect(row.to).not.toContain(entry.label);
+        expect(row.to).not.toBe(value);
+      }
+    }
+  });
+});
+
+describe('designRows', () => {
+  it('groups a whole-object change by the fields that change in it', () => {
+    const group = (from: object, to: object): string[] =>
+      designRows([{ path: 'base', from, to }], t).map((g) => g.group);
+    expect(
+      group({ solid: false, stackingLip: true }, { solid: false, stackingLip: false })
+    ).toEqual(['top']);
+    expect(group({ solid: false, stackingLip: true }, { solid: true, stackingLip: true })).toEqual([
+      'base',
+    ]);
+    expect(group({ solid: false, stackingLip: true }, { solid: true, stackingLip: false })).toEqual(
+      ['base']
+    );
+  });
+
+  it("groups a design's settings by the panel group that holds them, in the panel order", () => {
+    const groups = designRows(
+      [
+        { path: 'featureColors.enabled', from: false, to: true },
+        { path: 'lid.enabled', from: false, to: true },
+        { path: 'wallThickness', from: 1.2, to: 1.6 },
+        { path: 'compartments', from: null, to: { columns: 2 } },
+        { path: 'base.stackingLip', from: true, to: false },
+        { path: 'surfaceText', from: null, to: { lidText: 'Fuses' } },
+      ],
+      t
+    );
+    expect(
+      groups.map((group) => [group.group, group.label, group.rows.map((row) => row.label)])
+    ).toEqual([
+      ['shape', 'Shape', ['Wall thickness']],
+      ['top', 'Top', ['Lid', 'Base › stacking lip']],
+      ['interior', 'Interior', ['Compartments']],
+      ['text', 'Text', ['Surface text']],
+      ['appearance', 'Appearance', ['Feature colors']],
+    ]);
+  });
+
+  it('leaves the enabled leaf to the Off and On values, at any depth', () => {
+    const labels = designRows(
+      [
+        { path: 'base.solid', from: false, to: true },
+        { path: 'handles.front.enabled', from: false, to: true },
+        { path: 'wallPattern.enabled', from: false, to: true },
+        { path: 'scoop.enabled', from: false, to: true },
+      ],
+      t
+    ).flatMap((group) => group.rows.map((row) => row.label));
+    expect(labels).toEqual(['Handles › front', 'Finger scoop', 'Base › solid', 'Wall pattern']);
+  });
+});
+
+describe('designRows labels', () => {
+  it("uses the designer panel's labels in the reader's language", () => {
+    const de = (key: string): string =>
+      ({ 'binDesigner.labelTabs': 'Beschriftungslaschen', 'common.height': 'Höhe' })[key] ?? key;
+    const rows = designRows(
+      [
+        { path: 'height', from: 3, to: 6 },
+        { path: 'label.enabled', from: false, to: true },
+      ],
+      de
+    ).flatMap((group) => group.rows.map((row) => row.label));
+    expect(rows).toEqual(['Höhe', 'Beschriftungslaschen']);
+  });
+});

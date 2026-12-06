@@ -1,0 +1,169 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { LabelTabsSection } from './LabelTabsSection';
+import { useDesignerStore } from '@/features/bin-designer/store';
+import { DEFAULT_BIN_PARAMS, DEFAULT_UI_STATE } from '@/features/bin-designer/constants';
+import en from '@/i18n/locales/en';
+
+describe('LabelTabsSection', () => {
+  beforeEach(() => {
+    useDesignerStore.setState({
+      params: {
+        ...DEFAULT_BIN_PARAMS,
+        // Tabs must be enabled for the engraved-text subsection to render.
+        label: { ...DEFAULT_BIN_PARAMS.label, enabled: true },
+        compartments: { ...DEFAULT_BIN_PARAMS.compartments, cols: 2, rows: 1, cells: [0, 1] },
+      },
+      ui: { ...DEFAULT_UI_STATE },
+    });
+  });
+
+  it('renders label tabs toggle', () => {
+    render(<LabelTabsSection />);
+    expect(screen.getByText('Label tabs')).toBeInTheDocument();
+  });
+
+  it('renders one engraved-text input per compartment', () => {
+    render(<LabelTabsSection />);
+    // The list leads the section and is always expanded — the text IS the
+    // content, so it is never behind a disclosure.
+    expect(screen.getByLabelText('Engraved text for compartment 1')).toBeInTheDocument();
+    expect(screen.getByLabelText('Engraved text for compartment 2')).toBeInTheDocument();
+  });
+
+  it('commits typed text to the store on blur (deferred commit)', () => {
+    render(<LabelTabsSection />);
+    const input = screen.getByLabelText('Engraved text for compartment 1');
+    // Typing alone must NOT commit — that would regenerate the bin per keystroke.
+    fireEvent.change(input, { target: { value: 'SCREWS' } });
+    expect(useDesignerStore.getState().params.compartments.compartmentTexts).toBeUndefined();
+    // Blur flushes the pending value to the store.
+    fireEvent.blur(input);
+    expect(useDesignerStore.getState().params.compartments.compartmentTexts).toEqual(['SCREWS']);
+  });
+
+  it('names the tab height when the shelf sits above the ceiling', () => {
+    useDesignerStore.setState((s) => ({
+      params: { ...s.params, label: { ...s.params.label, edges: 'back', depth: 10, height: 15.8 } },
+    }));
+    const shown = (text: string): number =>
+      screen.queryAllByText(text).filter((el) => !el.closest('[aria-hidden="true"]')).length;
+    render(<LabelTabsSection />);
+    expect(shown(en['binDesigner.tabTooHighWarning'])).toBe(1);
+    expect(shown(en['binDesigner.tabBothCollisionWarning'])).toBe(0);
+    fireEvent.click(screen.getByRole('button', { name: /Tab shape/, expanded: false }));
+    expect(shown(en['binDesigner.tabTooHighWarning'])).toBe(1);
+  });
+
+  it('exposes aria-pressed on the support picker reflecting the active option', () => {
+    render(<LabelTabsSection />);
+    // Support lives inside the collapsed "Tab shape & size" group.
+    fireEvent.click(screen.getByRole('button', { name: /Tab shape/ }));
+    // Default support is 'bracket'.
+    expect(screen.getByRole('button', { name: 'Bracket', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Solid', pressed: false })).toBeInTheDocument();
+  });
+
+  it('shows the plate export for swappable labels without opening Plate fit', () => {
+    useDesignerStore.setState((s) => ({
+      params: {
+        ...s.params,
+        label: { ...s.params.label, enabled: true, mode: 'socket', depth: 14 },
+      },
+    }));
+    render(<LabelTabsSection />);
+
+    expect(screen.getByRole('button', { name: 'Export plates' })).toBeInTheDocument();
+  });
+
+  it('offers the removal hole on click-in sockets only, and stores it only when on', () => {
+    useDesignerStore.setState((s) => ({
+      params: {
+        ...s.params,
+        label: { ...s.params.label, enabled: true, mode: 'socket', depth: 14 },
+      },
+    }));
+    render(<LabelTabsSection />);
+    fireEvent.click(screen.getByRole('button', { name: /Plate fit/ }));
+
+    const hole = screen.getByRole('switch', { name: 'Removal hole' });
+    expect(hole).not.toBeChecked();
+    fireEvent.click(hole);
+    expect(useDesignerStore.getState().params.label.removalHole).toBe(true);
+    fireEvent.click(hole);
+    expect(useDesignerStore.getState().params.label.removalHole).toBeUndefined();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Slide-in' }));
+    expect(screen.queryByRole('switch', { name: 'Removal hole' })).not.toBeInTheDocument();
+  });
+
+  it('plate fit offset steps and displays in 0.05 increments', () => {
+    useDesignerStore.setState((s) => ({
+      params: {
+        ...s.params,
+        label: { ...s.params.label, enabled: true, mode: 'socket', depth: 14 },
+      },
+    }));
+    render(<LabelTabsSection />);
+    // Per-printer calibration, not a per-label choice — it folds into the
+    // collapsed "Plate fit" group alongside socket style and the fit sample.
+    fireEvent.click(screen.getByRole('button', { name: /Plate fit/ }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Increase Plate fit offset' }));
+    expect(useDesignerStore.getState().params.label.plateFitOffset).toBeCloseTo(0.05);
+    // Regression: the input rendered at 1 decimal, so a 0.05 store value
+    // displayed as "0.1" and the control looked stuck between steps.
+    expect(screen.getByLabelText('Plate fit offset')).toHaveValue(0.05);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Increase Plate fit offset' }));
+    expect(useDesignerStore.getState().params.label.plateFitOffset).toBeCloseTo(0.1);
+    expect(screen.getByLabelText('Plate fit offset')).toHaveValue(0.1);
+  });
+
+  it('exposes aria-pressed on the alignment picker when it is visible', () => {
+    // Alignment is hidden at full width; shrink the tab so the picker renders.
+    useDesignerStore.setState((s) => ({
+      params: { ...s.params, label: { ...s.params.label, width: 50, alignment: 'center' } },
+    }));
+    render(<LabelTabsSection />);
+    // Alignment answers "where does the label go", so it lives under Placement
+    // alongside edges rather than with the tab's dimensions.
+    fireEvent.click(screen.getByRole('button', { name: /Placement/ }));
+    expect(screen.getByRole('button', { name: 'Center', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Left', pressed: false })).toBeInTheDocument();
+  });
+
+  it('keeps only Label size and the shared look link under Tab text', () => {
+    useDesignerStore.setState((s) => ({
+      params: {
+        ...s.params,
+        compartments: { ...s.params.compartments, compartmentTexts: ['Bolts', ''] },
+        featureColors: { ...s.params.featureColors, enabled: true },
+      },
+    }));
+    render(<LabelTabsSection />);
+    fireEvent.click(screen.getByRole('button', { name: /Tab text/, expanded: false }));
+
+    expect(screen.getByText('Label size')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Open shared look' })).toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: 'Through-cut' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: 'Emboss' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Text depth')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Font')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Text color/ })).not.toBeInTheDocument();
+  });
+
+  it('plays a clip of the feature from the dot beside its toggle', () => {
+    render(<LabelTabsSection />);
+    fireEvent.click(screen.getByRole('button', { name: 'Watch a clip: Label tabs' }));
+    expect(screen.getByText(en['binDesigner.featureTip.labelTabs'])).toBeInTheDocument();
+  });
+
+  it('plays a clip of swappable plates beside the label style, with the socket note in the card', () => {
+    render(<LabelTabsSection />);
+    expect(screen.queryByText(en['binDesigner.tabMode.socketHint'])).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Watch a clip: Swappable label' }));
+    expect(screen.getByText(en['binDesigner.featureTip.labelPlates'])).toBeInTheDocument();
+    expect(screen.getByText(en['binDesigner.tabMode.socketHint'])).toBeInTheDocument();
+  });
+});

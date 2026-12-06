@@ -1,0 +1,312 @@
+# API
+
+Vercel serverless endpoints for cloud sharing, collaborative editing auth, and ML telemetry.
+
+```mermaid
+graph TB
+    Client[Client Browser]
+
+    subgraph "Endpoints"
+        POST_S["POST /api/share"]
+        GET_S["GET /api/share/[id]"]
+        PUT_S["PUT /api/share/[id]"]
+        DEL_S["DELETE /api/share/[id]"]
+        REPORT["POST /api/report/[id]"]
+        AUTH["POST /api/liveblocks-auth"]
+        ML["POST /api/ml-telemetry"]
+    end
+
+    subgraph "Validation (lib/)"
+        RL[rateLimit.ts] --- VAL[validation.ts]
+        VAL --- DVAL[designerValidation.ts]
+        CF[contentFilter.ts] --- SH[shared.ts]
+    end
+
+    subgraph "Storage"
+        BLOB[(Vercel Blob)]
+        REDIS[(Redis KV)]
+    end
+
+    Client --> POST_S & GET_S & PUT_S & DEL_S & REPORT & AUTH & ML
+    POST_S & PUT_S --> VAL & CF
+    POST_S --> DVAL
+    RL --> REDIS
+    POST_S & GET_S & PUT_S & DEL_S --> BLOB
+    ML --> REDIS
+    AUTH -->|Liveblocks SDK| BLOB
+```
+
+## Endpoints
+
+| Endpoint                        | Method         | Rate Limit | Purpose                                                          |
+| ------------------------------- | -------------- | ---------- | ---------------------------------------------------------------- |
+| `/api/share`                    | POST           | 100/min    | Create layout or designer share                                  |
+| `/api/share/[id]`               | GET            | 100/min    | Fetch share with metadata                                        |
+| `/api/share/[id]`               | PUT            | 100/min    | Update share (requires delete token)                             |
+| `/api/share/[id]`               | DELETE         | 100/min    | Delete share (requires delete token)                             |
+| `/api/report/[id]`              | POST           | 10/hr      | Report inappropriate share                                       |
+| `/api/liveblocks-auth`          | POST           | 100/min    | Collaborative editing session auth                               |
+| `/api/ml-telemetry`             | POST           | 100/min    | Aggregated ML training data                                      |
+| `/api/docs-ask`                 | GET            | none       | Ask AI status: `{ enabled, resting, limited, backAt }`           |
+| `/api/docs-ask`                 | POST           | 20/hour    | `{ op: 'ask' }` streams an answer as server-sent events          |
+| `/api/docs-ask`                 | POST           | 20/hour    | `{ op: 'compact' }` condenses a chat into a signed summary       |
+| `/api/docs-ask`                 | POST           | 60/hour    | `{ op: 'feedback' }` sends a thumb, or its reason and note       |
+| `/api/docs-ask`                 | POST           | 30/hour    | `{ op: 'title' }` names a chat from its first signed turn        |
+| `/api/docs-ask`                 | POST           | none       | `{ op: 'resume' }` goes on with a turn after a browser tool      |
+| `/api/mcp`                      | POST           | 600/hour   | Public MCP server: compute tools for outside agents              |
+| `/api/mcp/account`              | POST           | 300/hour   | The MCP server for a call with an account token                  |
+| `/api/oauth/metadata`           | GET            | none       | OAuth discovery documents for assistants                         |
+| `/api/oauth/token`              | POST           | 600/hour   | OAuth tokens for assistants                                      |
+| `/api/oauth/authorize`          | GET            | 30/10 min  | Checks an assistant's request, then opens the consent page       |
+| `/api/oauth/consent`            | GET, POST      | 60/10 min  | The signed-in maker reads and answers a pending request          |
+| `/api/oauth/grants`             | GET, DELETE    | 60/10 min  | The signed-in maker lists and ends an assistant's access         |
+| `/api/oauth/proposals`          | GET, POST      | 120/10 min | The signed-in maker lists and decides an assistant's proposals   |
+| `/api/oauth/versions`           | GET, POST      | 60/10 min  | The signed-in maker lists and restores kept versions             |
+| `/api/auth/login/[provider]`    | GET            | 30/min     | Begin OAuth flow (Google / GitHub)                               |
+| `/api/auth/callback/[provider]` | GET            | 30/min     | OAuth code exchange + session mint                               |
+| `/api/auth/logout`              | POST           | 100/min    | Clear session cookie + KV row                                    |
+| `/api/auth/me`                  | GET            | 100/min    | Return signed-in user profile                                    |
+| `/api/sync/layouts/[id]`        | GET/PUT/DELETE | 60–240/min | Per-user layout sync (LWW + tombstone)                           |
+| `/api/sync/designs/[id]`        | GET/PUT/DELETE | 60–240/min | Per-user Bin Designer design sync                                |
+| `/api/sync/manifest`            | GET            | 240/min    | Per-user index + If-Modified-Since 304                           |
+| `/api/sync/export`              | GET            | 240/min    | ZIP of all live items + manifest                                 |
+| `/api/sync/account`             | DELETE         | 60/min     | Cascade-delete account + KV + blobs                              |
+| `/api/meshes/[hash]`            | PUT            | 60/min     | Store an imported mesh file once by its SHA-256                  |
+| `/api/meshes/[hash]`            | HEAD           | 240/min    | Whether this account holds a mesh file, with its Blob URL        |
+| `/api/kofi-webhook`             | POST           | 60/min     | Ko-fi payment ingest → supporters                                |
+| `/api/supporters`               | GET            | 120/min    | Public supporter list for /supporters                            |
+| `/api/supporters/me`            | GET            | 120/min    | The caller's own supporter status (200 for anonymous)            |
+| `/api/supporters/me`            | PATCH          | 20/hour    | Rewrite the caller's own name/message/anonymity + badge          |
+| `/api/community`                | POST           | 10/day     | Publish a design to the community showcase                       |
+| `/api/community`                | GET            | 240/min    | Browse/paginate the community showcase index                     |
+| `/api/community?capabilities=1` | GET            | none       | Report the publish/prints/description server switches            |
+| `/api/community?describe=1`     | POST           | 20/hour    | Draft a design's description with Claude Haiku                   |
+| `/api/community/[id]`           | GET            | 240/min    | Fetch a single community design's detail                         |
+| `/api/community/[id]`           | PUT            | 60/day     | Update a published design (owner only)                           |
+| `/api/community/[id]`           | DELETE         | 60/day     | Unpublish a design (owner, or admin via `COMMUNITY_ADMIN_TOKEN`) |
+| `/api/community/prints`         | GET            | 240/min    | List a design's print reports plus the derived summary           |
+| `/api/community/prints`         | PUT            | 10/day     | Create or replace the caller's own print report                  |
+| `/api/community/prints`         | DELETE         | 60/day     | Delete the caller's own print report                             |
+| `/api/community/prints`         | POST           | 10/hour    | `{ action: 'report' }` flag someone else's print report          |
+| `/api/bin-files/[id]`           | GET            | 30/hour    | A bin's print file, made once, as a 302 to its blob              |
+
+`?describe=1` (`_lib/communityDescribe.ts`) is off (503) unless `COMMUNITY_DESCRIBE_ENABLED=true` and `ANTHROPIC_API_KEY` is set; `capabilities` reports it as `describeEnabled`. It needs no session, refuses another origin, and adds each call's cost to `communityDescribe:spend:{day}`; at `COMMUNITY_DESCRIBE_DAILY_CAP_USD` (default 2) it answers 429 `RESTING` until the next UTC day. A draft that fails the description low-effort check answers 502, and the client keeps its template.
+
+See [`auth/README.md`](./auth/README.md) for the OAuth setup and [`sync/README.md`](./sync/README.md) for sync semantics, quotas, and the LWW + tombstone state machine.
+
+## Mesh store
+
+Each imported mesh is one Blob file at `meshes/{hash}`, the SHA-256 of its bytes (layout in `src/shared/generation/meshFile.ts`, mirrored by `_lib/meshFile.ts`). Public and write-once: the URL needs the hash, and the hash needs the content. Clients read it from the CDN. `users:{uid}:meshes` holds an account's hashes and sizes, with totals in `users:{uid}:meshUsage` checked against `MESH_QUOTA_BYTES` and `MESH_QUOTA_COUNT` in the same Lua step that records a hold; `mesh:holders:{hash}` is the refcount set. Off unless `MESH_STORE_ENABLED=true`, which also gates synced designs naming files by hash (`sync/README.md`).
+
+## Ask AI (`docs-ask.ts`, `_lib/docsAsk/`)
+
+The docs assistant on `/docs`, on `claude-sonnet-5-5`, with the corpus that `scripts/build-docs-llms.ts` writes to `dist/docs/ask/`: a page map in the system prompt, and the `read_page`, `search_docs`, `drawer_fit`, `plan_layout`, `split_plan`, `bin_size_for` and `print_estimate` tools. The client keeps the history, and each request rebuilds it to the same bytes, so the prompt cache and the thinking blocks stay valid. `drawer_fit` and `plan_layout` run the app's own code through `_lib/agent`, a bundle that `scripts/build-agent-server.ts` builds. A browser tool (`CLIENT_TOOLS`: `list_my_layouts`, `read_my_layout`, `read_my_settings`) reads the reader's own data once they allow it. It ends the request with a signed `pending` envelope, and `resume` goes on once the reader's browser answers. Each envelope runs once (`docsAsk:resume:{nonce}`), so production refuses `resume` without Redis.
+
+Off unless `DOCS_ASSISTANT_ENABLED=true` and `ANTHROPIC_API_KEY` is set. Each answer adds its cost to `docsAsk:spend:{day}`. A model call that ends without its final usage adds at least its estimate: its input and every output token that it may write. At `DOCS_ASSISTANT_DAILY_CAP_USD` (default 5) the endpoint answers 429 `RESTING` until the next UTC day. In production, and only when the reader's analytics switch is on, it sends `$ai_*` traces with the question, answer, tool inputs and server tool results to PostHog. A question is one trace and a chat is one session: a request that waits for the browser sends a `browser-wait` span, and the last request sends the `$ai_trace` event with the question's totals. Follow-ups need `TOKEN_SALT` to sign turns. `DOCS_ASK_CORPUS_DIR` points a local run, such as `pnpm run docs:ask-eval`, at another docs build.
+
+A request with `door: 'app'` comes from the panel in the app. That door lists `propose_changes` (`CLIENT_TOOLS`); the docs door lists it only while the app door is on for everyone, as a `#changes=` link. The app door signs with its own keys, counts `app.ask` (60/hour) and `appAsk:spend:{day}` against `APP_ASSISTANT_DAILY_CAP_USD` (default 20), and is off unless `APP_ASSISTANT_ENABLED=true`, or `staff` for the user ids in `APP_ASSISTANT_STAFF` (comma-separated; traces set `docs_ask_staff`). `GET ?door=app` reports its state. Its `done` event carries a compact copy of the turn, which the panel keeps: large browser data trimmed by each tool's `compact` rule, images as notes, and page reads trimmed on rebuild (`api/_lib/docsAsk/compact.ts`).
+
+Only the app door limits one asker's day: past `APP_ASSISTANT_DAILY_QUESTIONS` (default 15) it answers 429 `DAILY_LIMIT` (`_lib/docsAsk/dayLimits.ts`). An ask carries at most 59 turns, so its reply leaves at most 60 for the compact op. Each turn's signature (`v: 2`) covers the one before it, and the first covers the session id. The server uses only the part before the first link that fails, or that has an unknown `v`. It drops and counts the rest in `start`'s `dropped`, and the next turn starts a new chain. A repeated signature fails the request. Each turn records `tokens`, what its last round read and wrote, and a `pending` envelope signs the same running total. Before a call, the server adds the new question to the larger of that count and its own count of the rebuilt history (three bytes of JSON to a token, thinking signatures left out), and answers 413 past `SIZE_BUDGET_TOKENS` (150,000). Each later round counts again, and a turn that it stops ends with `tooLong` and no signed turn. The 512 KiB body cap is the second limit (`api/_lib/docsAsk/size.ts`). An app ask or resume can also carry one JPEG photo, 3 MB in all (`overBodyCap`); the turn and its `pending` envelope sign only its hash and size, and each resume must send the same image again. `done` sends `size: { used, budget, bodyLimit }`.
+
+Past 90%, or at 40 turns, the panel sends `op: 'compact'`: Sonnet 5.5 summarizes all but the last 4 turns into one signed summary turn, and the server signs the kept turns again as a new chain from it. It keeps fewer turns when those alone would fill half of either limit, and none as a last resort, so a full chat of a few huge turns still condenses. No size gate applies to it. It takes a body up to 2 MiB and counts against `docs.compact` or `app.compact` and the door's cap. Its summary call runs on when the reader leaves, for at most 100 seconds, so that its true usage counts. A carry adds `from: { door, sessionId }`, and condenses all of that chat into a summary for the new `sessionId`. A chat that lost a turn condenses whole too, so no kept turn goes out of line with the panel's.
+
+`op: 'title'` names a chat (`_lib/docsAsk/title.ts`): Haiku 5.5 reads the chat's first turn, which the server verifies, and writes one line. Each first turn gets one call in 30 days (`docsAsk:title:{signature}`), then 409 `TITLED`. The call counts against `docs.title` or `app.title` and the door's cap.
+
+## MCP server (`mcp.ts`, `_lib/mcp/`)
+
+A public MCP server on stateless Streamable HTTP with the official SDK. It speaks protocol 2026-07-28 and answers 2025-era clients. It lists the compute tools from `_lib/agent`: `drawer_fit`, `plan_layout`, `plan_drawers`, `check_layout`, `split_plan`, `baseplate_setup`, `bin_size_for`, `print_estimate`, `design_bin` and `design_bins`. It also lists `docs_search` and `docs_read` (`_lib/mcp/docs.ts`), prompts (`_lib/mcp/prompts.ts`) and the Agent Skill as `skill://` resources (`_lib/mcp/skills.ts`). The compute tools keep nothing, and each tool with a link but `drawer_fit` also returns it as a `resource_link` part. For a plan or a layout file with a bin, `plan_layout` and `check_layout` return the drawer map as a PNG too, and `design_bin` returns a drawing of the bin from its settings: `api/_lib/mcp/planImage.ts` draws them with `@resvg/resvg-js` and the font that `includeFiles` ships. For a host with MCP Apps, `plan_layout` and `design_bin` each name a view (`api/_lib/mcp/planApp.ts`, `api/_lib/mcp/binApp.ts`) that draws the same picture from the `_meta` of the result, on the shared page of `api/_lib/mcp/appView.ts`. Each request gets its own server and transport, and carries one JSON-RPC message, so the limits below count tool calls. `vercel.json` gives `/api/mcp` open CORS headers, and a firewall rule lets it past Bot Protection.
+
+Off unless `MCP_SERVER_ENABLED=true`. Hosted clients share IP addresses, so the `mcp.call` limit per IP is loose. `mcp:calls:{day}` counts every request against `MCP_DAILY_CALL_CAP`, and production refuses when Redis is missing or fails. Until `TOOL_CALL_EVENT_CEILING` tool calls and `OTHER_EVENT_CEILING` other requests in a day (a notification or `ping` counts against neither), `_lib/mcp/analytics.ts` sends the `@posthog/mcp` events, without tool arguments, results or error text, and with `mcp_access` (`account` or `public`). A failed call carries one fixed reason code from `toolFailure` in `$mcp_error_type`, and no error text. Its answer to a 2025-era `initialize` carries an `Mcp-Session-Id` (`sessionTokenFor`), so the client's later calls keep its name. While it records, the SDK also lists `send_feedback` and answers it: a report goes out as `$mcp_feedback` with the agent's own text.
+
+`server.json` at the repo root is the entry for the MCP Registry, named on the app's domain. release-please bumps its `version` with the app's. `mcp-publisher login dns` proves the domain with a TXT record on the apex (Bot Protection challenges the `/.well-known` file of the HTTP method), and `mcp-publisher publish` sends the entry.
+
+## OAuth for assistants (`oauth/`, `_lib/oauth/`)
+
+Our OAuth 2.1 server gives an assistant a token for a maker's account. Off unless `MCP_ACCOUNT_ACCESS_ENABLED=true`: each endpoint then refuses, except `oauth/grants.ts`, `oauth/proposals.ts` and `oauth/versions.ts`, which need only the app session. `staff` opens it only to the account ids in `MCP_ACCOUNT_ACCESS_STAFF` (`oauth/consent.ts`, `_lib/mcp/accountAuth.ts`). `oauth/metadata.ts` serves both discovery documents (the `/.well-known/` rewrites). `oauth/authorize.ts` resolves the client from its metadata document (`_lib/oauth/client.ts`, with the SSRF guards) and keeps the request for 10 minutes. A cookie ties the request to its browser. The POST of `oauth/consent.ts` makes the code. `oauth/token.ts` exchanges a code with its PKCE verifier, or a refresh token. `_lib/oauth/store.ts` holds the rules: Redis keeps a code or a token only as a hash, and a grant record holds the account, the client and the scopes. A code or a refresh token works one time, and a second use ends the grant. `mcp/account.ts` serves the MCP tools to a call with an access token for this resource (`_lib/mcp/accountAuth.ts`), and answers 401 with a challenge without one. Both MCP endpoints run `_lib/mcp/door.ts` with one daily cap. `library:read` runs the reads (`_lib/mcp/accountTools.ts`), `library:write` the saves (`_lib/mcp/accountStore.ts`) and the proposals (`_lib/mcp/proposalStore.ts`), and `library:edit` the direct changes and the kept versions (`_lib/mcp/editTools.ts`). Each grant lists all of these tools. A call without its scope gets 403 with an `insufficient_scope` challenge (`scopeChallenge`), so a client can ask the maker for the scope.
+
+## Bin print files (`bin-files/[id].ts`, `_lib/binFilesLink.ts`)
+
+`createBinFilesLink(designFile, format)` keeps the design and the format in Redis for 24 hours under a random UUID and returns `/api/bin-files/<uuid>`. A GET answers 302 to the Blob `bin-files/<sha256 of design, format, kind, app version>/<file name>`, which the first GET makes: the designer's download with Split off, a 3MF with `DEFAULT_PRINT_SETTINGS`. 410 for an unknown or expired link, 422 with the reason for an STL imprint or a design that fails the designer's rules, 500 when generation fails, 503 unless `BIN_FILES_ENABLED=true`. A new file counts against `binFiles.make` (30 an hour per IP; a layout ZIP counts against `binFiles.makeLayout`, 3 an hour) and `BIN_FILES_DAILY_CAP` (300 files a day, closed in production without Redis; a layout ZIP counts each bin file and its baseplate); a redirect to an existing blob counts for neither. `scripts/build-bin-files-server.ts` bundles `src/server/binFiles.ts` with the kernel and copies `occt-wasm.wasm` beside it, since a function file from pnpm's linked `node_modules` fails the deploy. The function's `includeFiles` ships that copy and `src/shared/fonts/assets/`. `createBinFilesLink(layoutFile, format, 'baseplate')` makes the layout's baseplate instead, as the baseplate page's download, split for the layout's bed. `'layout'` makes the ZIP of Export Layout (`exportLayoutFiles`) when it holds at most `LAYOUT_FILE_BIN_FILES_MAX` bin files (`countLayoutBinFiles`, the planner's own grouping) and `LAYOUT_FILE_LABEL_PLATES_MAX` label plates (`countLabelPlates`, which repeat for each placed bin). With `exportFormat`, `design_bin`, `baseplate_setup` and `check_layout` on MCP give such a link (`_lib/mcp/printFiles.ts`). `binFilesLink.ts` takes only types from the bundle, so the MCP functions load no kernel.
+
+## Photo scans for assistants (`_lib/mcp/photoScans.ts`)
+
+With `MCP_PHOTO_TRACE_ENABLED=true`, `/api/mcp` and `/api/mcp/account` list `start_photo_scan` and `read_photo_scan`. A scan is a phone-scan session (`scan-session/[token].ts`) whose record holds `assistant: true` and lives 30 minutes. Its page is `/scan/<id>?for=assistant`. Each upload to it adds a photo to `scan:session:<id>:photos`, up to 8 (409 past that), and none replaces another. `read_photo_scan` parses each photo's SVG into outlines (`src/agent/tools/photoScan.ts`), and `design_bin` takes `trace "<id>.p<n>.t<n>"` in a path pocket through `ToolContext.scanPhotos`. The photo stays on the device or goes to the GPU trace service as in the app; only the outlines reach Redis. Opening a scan counts as an MCP call (`mcp.call`, the daily cap), and an upload counts against `scan.upload`.
+
+With the trace service on too (`_lib/traceServer.ts`), both list `start_photo_upload`: a curl command with a 10-minute token whose `scan` claim names one open scan. The service relays the outlines with `X-Trace-Relay`, which `relaySigned` checks, and a signed relay skips `scan.upload`. A scan gives 16 tokens, each held to `trace.token` and to half of `TRACE_DAILY_CAP`.
+
+On `/api/mcp/account`, `save_design` reads the same traces, and `save_cutouts` (`library:write`) saves pockets of a design link as one item of the cutout library (`AccountStore.addCutoutItem`, `clib_<uuid>`). It is listed only while both `MCP_PHOTO_TRACE_ENABLED` and `CUTOUT_LIBRARY_SYNC_ENABLED` are `true`. The item passes the validation of a client `PUT` to `/api/sync/cutoutItems`, so it syncs to the app as any other item.
+
+## GPU trace token (`trace-token.ts`, `_lib/traceToken.ts`)
+
+`GET /api/trace-token` returns `{ enabled, rest? }`: the app asks before an upload only while tracing is on, and `rest` (`paused` by `TRACE_PAUSED_UNTIL`, `full`, `unavailable`) says why. `POST` returns a 10-minute token and the trace service's `/trace` URL, so the photo goes straight there, not through Vercel. Off unless `TRACE_SERVER_ENABLED=true` with `TRACE_SERVER_URL` and `TRACE_TOKEN_SECRET`; on any refusal the client traces on the device. Limits: 30 tokens an hour per IP (`trace.token`), and `TRACE_DAILY_CAP` (2,000) a day via `_lib/dailyCount.ts`, closed in production without Redis. The service host needs the same `TRACE_TOKEN_SECRET`, and `TRACE_ALLOWED_ORIGINS` set to the app's origin, or the browser's CORS preflight fails (`services/trace/README.md`). `services/trace/trace_service/tokens.py` checks the same format; a shared literal in both tests keeps them in step.
+
+## Ko-fi supporter ingest
+
+`/api/kofi-webhook` is the **only** way a supporter reaches `/supporters`. Ko-fi
+has no read API and no webhook replay, so this is a one-shot feed: anything not
+recorded on delivery is gone. That drives three rules.
+
+- **Fail loudly, never silently 200.** Missing `KOFI_VERIFICATION_TOKEN` → 503;
+  Redis down → 503. Ko-fi retries on a failure response, so a 503 is
+  recoverable while a cheerful 200 loses the supporter permanently.
+- **Verify before touching Redis.** The token is compared (constant-time) before
+  any I/O, so forged requests cost nothing. Rate limiting sits _behind_ that as a
+  backstop for a leaked token — it is not the front door.
+- **Dedupe twice.** `message_id` guards Ko-fi's retries, and the donor id guards
+  repeat donations from the same person. One script writes the supporter, the
+  total and the mark, so a failed delivery leaves nothing behind for its retry.
+
+**Privacy.** Stored: a salted donor-id hash, a display name, a join date and,
+for a public name only, the message. Never stored: the email, or the amount of
+any one person. `deriveDonorId` salts with
+`TOKEN_SALT` and refuses to derive an id without it — an _unsalted_ SHA-256 of
+an email is brute-forcible against a wordlist, so it would effectively still be
+an email.
+
+**Untrusted input.** `from_name` is arbitrary text typed by a stranger that
+renders on a public page. `normalizeDisplayName` honours Ko-fi's `is_public`,
+strips characters that must never render (C0/C1 controls, zero-width, and bidi
+overrides — U+202E can make a name display as something else; `contentFilter`
+folds these for _matching_ but returns the original string), then caps to
+`MAX_DISPLAY_NAME_LENGTH` and runs `contentFilter` on exactly the text that will
+be shown. A rejected name makes the supporter _anonymous_ rather than dropping
+them — the name is untrusted, the person isn't.
+
+**Order is load-bearing** in that function: bound → strip → cap → filter.
+Filtering last keeps the filter's backtracking regexes on a short string (they
+go quadratic on long input — see the ReDoS note below) and means we judge what
+actually renders rather than characters past the cut. Stripping before the cap
+stops invisible padding from pushing a real name off the end.
+
+**`contentFilter` quantifiers stay bounded.** `/on\w+\s*=/` backtracked
+quadratically on `"ononon…"` (120KB took 4.7s). Any new pattern there must not
+use an unbounded quantifier followed by a required literal.
+
+Seed the pre-webhook backfill once with `pnpm seed-supporters` (`--dry-run` to
+preview); see `src/features/supporters/README.md`. `pnpm restore-supporter-messages --csv`
+(also `--dry-run`) fills what a Ko-fi export still holds: a message the old
+140-character cap cut, or a message or join date never stored, always from the
+record's own donor.
+
+## Supporter recognition (`_lib/supporterLink.ts`)
+
+A signed-in account is matched to its Ko-fi donor record so supporting can be
+recognized in the app. The match runs on salted hashes of **provider-verified**
+email addresses — never on a raw address, and never on one the user typed. That
+restriction is doing two jobs:
+
+- **No oracle.** A free-text "which email did you use?" field would let anyone
+  probe `supporters:donors` for arbitrary addresses and enumerate who supports
+  this project.
+- **No takeover.** A linked supporter can rewrite the name and message on their
+  own bin via `PATCH /api/supporters/me`, so claiming a stranger's donor record
+  would mean editing their public presence on the wall. Restricting candidates
+  to addresses the OAuth provider verified for _this_ account means a successful
+  claim is, by construction, the person who owns that mailbox. `SET NX` on
+  `supporters:link:{donorId}` makes the claim bind exactly once.
+
+The cost is coverage: someone who paid from an address on neither their Google
+nor their GitHub account cannot be matched automatically and has to ask. That
+trade is deliberate. GitHub's `/user/emails` is therefore fetched on every
+sign-in rather than only as a fallback, and its failure is soft — sign-in still
+succeeds, it just matches fewer supporters.
+
+Candidates are stored on the profile (`donorCandidates`, hashes only) so someone
+who supports **after** signing in is matched on their next status read rather
+than waiting up to a 30-day session for the next sign-in.
+
+**The badge** lives in `supporters:authors`, a SET of `authorPublicId` — the
+same id already public on every community card, so a gallery page resolves its
+whole grid with one `SMISMEMBER` and nothing private is read. Membership _is_
+the privacy switch: opting out is an `SREM`. The lookup fails **soft** (a Redis
+hiccup costs a badge, not the gallery), unlike the link itself, which reports
+its failures — silently answering "not a supporter" to someone who just paid is
+the outcome worth surfacing.
+
+**Editing is a second door onto public text**, so `PATCH /api/supporters/me`
+re-runs the same `normalizeDisplayName` / `filterMessage` gauntlet the webhook
+does, on the server, with its own scarce rate limit. Clearing the name clears
+the message with it — that invariant lives in `serializeDonorRecord`, so it
+holds whether or not the caller thought to send both.
+
+**Account deletion** releases the link and the badge but keeps the donor record:
+it is the wall, it carries no user identifier, and dropping it would quietly
+reduce the supporter count. Keeping the claim would also lock the record forever
+against the same person signing in again.
+
+## Validation Library (`lib/`)
+
+| File                    | Purpose                                                                         |
+| ----------------------- | ------------------------------------------------------------------------------- |
+| `validation.ts`         | Layout schema: 500KB max, 2500 bins, sanitize strings, validate hex colors      |
+| `designerValidation.ts` | BinParams schema: 100KB max, enum checking, dimension constraints               |
+| `contentFilter.ts`      | Blocklist (~30 terms) with NFKD + confusable normalization, XSS / spam patterns |
+| `rateLimit.ts`          | Sliding window counters via Redis; fail-closed if Redis unavailable             |
+| `shared.ts`             | Share ID validation, `hashToken()` (SHA-256), error codes                       |
+
+## Share System
+
+**Two share types:**
+
+- **Layout shares** — full Layout data (bins, layers, categories, drawer); 500KB max
+- **Designer shares** — BinParams only; 100KB max; `type: 'designer'` in request
+
+**Authentication (no user accounts):**
+
+```
+1. Client generates 32-char hex token (128-bit entropy)
+2. Server hashes: SHA-256(TOKEN_SALT + token)
+3. Hash stored in Redis (`share:hash:{id}`); legacy shares may have it in blob metadata
+4. Client presents original token for PUT/DELETE
+5. Constant-time comparison prevents timing attacks
+```
+
+**Redis key namespaces (see `_lib/redisKeys.ts`):**
+
+| Key                            | Purpose                                                                             |
+| ------------------------------ | ----------------------------------------------------------------------------------- |
+| `share:hash:{id}`              | Delete-token hash (acquired AFTER blob put succeeds)                                |
+| `share:reports:{id}`           | Abuse-report counter (1-year TTL)                                                   |
+| `share:lastAccessed:{id}`      | ISO timestamp of last GET (1-year TTL)                                              |
+| `share:permission:{id}`        | Permission from the last update (120s TTL, covers blob CDN lag)                     |
+| `share:revision:{id}`          | Last `lastUpdatedAt` handed to a write, and whether a write proved it               |
+| `share:permissionVersion:{id}` | Stamp, ETag and permission of the blob that the last landed write stored (120s TTL) |
+| `ratelimit:{action}:{ip}`      | Sliding-window rate-limit counter                                                   |
+
+Share creation uses `put({ allowOverwrite: false })` as an atomic CAS lock — concurrent POSTs racing on the same shareId produce exactly one winner.
+
+**Share ID formats (backwards compatible):**
+
+- Base36 timestamp: `{timestamp}-{7-char-random}` (current)
+- UUID: `xxxxxxxx-xxxx-...` (legacy)
+- 12-char alphanumeric (legacy)
+
+## Key Constraints
+
+| Resource         | Limit                 |
+| ---------------- | --------------------- |
+| Layout payload   | 500KB                 |
+| Designer payload | 100KB                 |
+| Bins per layout  | 2,500                 |
+| Grid dimensions  | 1–50                  |
+| Layers           | 1–10                  |
+| Categories       | 20                    |
+| Label length     | 24 chars              |
+| Notes length     | 256 chars             |
+| Report threshold | 5 reports → escalated |
+
+## Gotchas
+
+1. **No user accounts** — shares secured by random delete tokens, not authentication
+2. **Redis fail-closed** — if Redis unavailable, rate limiting denies all requests for safety
+3. **TOKEN_SALT required** — `TOKEN_SALT` env var must be set; token hashing breaks without it
+4. **Designer type field** — layout shares omit `type`; designer shares require `type: 'designer'`
+5. **Metadata in same Blob** — timestamps, token hash, report count all stored in the Blob file metadata
+6. **Permission coupling** — `edit` permission auto-grants Liveblocks `FULL_ACCESS`
+7. **Liveblocks optional** — fails gracefully if `LIVEBLOCKS_SECRET_KEY` not set
+8. **Content filter minimal** — ~30 term blocklist; production should supplement with external service
+9. **IP hashing for privacy** — rate limiter hashes IP with SHA-256 before using as Redis key
+10. **Rate limiting is one atomic call** — check-and-consume runs as a Lua script, so concurrent
+    requests can't each read a below-limit count and all be admitted. Its behaviour is covered by
+    `api/_lib/rateLimit.integration.test.ts` against a real Redis; a mocked ioredis cannot execute
+    the script, so changes to it are unverified by the unit suites.

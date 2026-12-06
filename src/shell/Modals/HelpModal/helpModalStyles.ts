@@ -1,0 +1,54 @@
+/**
+ * Shared style objects and shortcut interfaces
+ * used by both `HelpModal` and `HelpModalSections`.
+ *
+ * Extracted so the React components can stay focused on layout and the
+ * data layer (`helpModalShortcutData`) can pull in the types without
+ * dragging the rest of the modal along.
+ */
+
+import type { CSSProperties } from 'react';
+
+// Style constants to avoid recreating objects on each render
+export const STYLES = {
+  sectionHeader: {
+    fontSize: 'var(--text-sm)',
+    fontWeight: 'var(--font-semibold)',
+    color: 'var(--text-tertiary)',
+    textTransform: 'uppercase',
+    letterSpacing: '0.05em',
+  } as CSSProperties,
+  textPrimary: { color: 'var(--text-primary)' } as CSSProperties,
+  colorPrimary: { color: 'var(--color-primary)' } as CSSProperties,
+  // Containers
+  tipsList: {
+    backgroundColor: 'var(--bg-elevated)',
+    border: '1px solid var(--border-subtle)',
+    fontSize: 'var(--text-sm)',
+    color: 'var(--text-secondary)',
+  } as CSSProperties,
+  blockedZonesContent: {
+    backgroundColor: 'var(--bg-elevated)',
+    border: '1px solid var(--border-subtle)',
+    fontSize: 'var(--text-sm)',
+    color: 'var(--text-secondary)',
+  } as CSSProperties,
+  buttonCompact: { minWidth: 'auto', minHeight: 'auto' } as CSSProperties,
+} as const;
+
+// Shortcut categories with their shortcuts
+export interface ShortcutItem {
+  keys: string | readonly string[];
+  descriptionKey: string; // Translation key
+  modifier?: boolean; // Whether to show Ctrl/⌘ prefix
+  shift?: boolean; // Whether to show Shift prefix
+  /** Listed only while Ask AI in the app is on. */
+  askAi?: boolean;
+}
+
+export interface ShortcutCategory {
+  id: string;
+  nameKey: string; // Translation key
+  icon: React.ReactNode;
+  shortcuts: ShortcutItem[];
+}

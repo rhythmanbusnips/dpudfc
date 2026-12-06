@@ -1,0 +1,203 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { create } from 'zustand';
+import type { Layout } from '@/core/types';
+import type { CommandType, RestoreLayoutCommand, SelectionSnapshot } from '@/core/cqrs/commands';
+import { createCommand } from '@/core/cqrs/commands';
+import type { CommandBus } from '@/core/cqrs/bus/commandBus';
+import { useLayoutStore } from '@/core/store/layout';
+import { useSelectionStore } from '@/core/store/selection';
+import { useToastStore } from '@/core/store/toast';
+import { useHalfGridModeStore } from '@/core/store/halfGridMode';
+import { CONSTRAINTS } from '@/core/constants';
+import { mlTracking } from '@/shared/analytics/useMLTracking';
+import { getCommandDescriptionKey } from '@/core/cqrs/commandDescriptions';
+import { getStaticTranslation } from '@/i18n';
+
+export function captureSelectionSnapshot(): SelectionSnapshot {
+  const s = useSelectionStore.getState();
+  return {
+    activeLayerId: s.activeLayerId,
+    activeCategoryId: s.activeCategoryId,
+    selectedBinIds: [...s.selectedBinIds],
+    focusedBinId: s.focusedBinId,
+    quickLabelBinId: s.quickLabelBinId,
+  };
+}
+
+function describeEntry(commandType: CommandType | 'unknown', commandCount = 1): string {
+  return getStaticTranslation(getCommandDescriptionKey(commandType, commandCount), {
+    count: commandCount,
+  });
+}
+
+export interface HistoryEntry {
+  layout: Layout;
+  commandType: CommandType | 'unknown';
+  /** How many `commandType` commands in a batch changed the layout. A mixed batch counts as one. */
+  commandCount?: number;
+  /** Selection captured at the same moment as `layout`. */
+  selection?: SelectionSnapshot;
+  /**
+   * Half-grid mode to restore with `layout`. Set only when the entry's own
+   * action changed the mode: the mode is a preference outside the layout,
+   * so other entries must leave it as the user last set it.
+   */
+  halfGridMode?: boolean;
+}
+
+export type HistoryEntryDetails = Pick<HistoryEntry, 'commandCount' | 'halfGridMode'>;
+
+function entryForCurrentState(entry: HistoryEntry): HistoryEntry {
+  return {
+    ...entry,
+    layout: useLayoutStore.getState().layout,
+    selection: captureSelectionSnapshot(),
+    ...(entry.halfGridMode === undefined
+      ? {}
+      : { halfGridMode: useHalfGridModeStore.getState().halfGridMode }),
+  };
+}
+
+let restoreBus: Pick<CommandBus, 'dispatch'> | null = null;
+
+export function connectHistory(bus: Pick<CommandBus, 'dispatch'>): void {
+  restoreBus = bus;
+}
+
+/** Taken before the stacks move, so a failure leaves them as they were. */
+function restorer(): (payload: RestoreLayoutCommand['payload']) => void {
+  const bus = restoreBus;
+  if (!bus) throw new Error('Undo ran before the command bus loaded');
+  return (payload) => {
+    bus.dispatch(createCommand('layout.restore', payload));
+  };
+}
+
+interface HistoryState {
+  past: HistoryEntry[];
+  future: HistoryEntry[];
+
+  canUndo: boolean;
+  canRedo: boolean;
+
+  push: (
+    layout: Layout,
+    commandType?: CommandType | 'unknown',
+    selection?: SelectionSnapshot,
+    details?: HistoryEntryDetails
+  ) => void;
+  undo: () => void;
+  redo: () => void;
+  clear: () => void;
+}
+
+/**
+ * History store — undo/redo stack (max 100 states).
+ *
+ * Snapshots are pushed by `undoCaptureMiddleware`. `undo()` / `redo()`
+ * dispatch a `layout.restore` command via the command bus, which routes
+ * through `handleRestoreLayout` to apply the layout + selection state.
+ * The bus path means the restore is observable by analytics middleware
+ * and replayable through the event store, while undoCapture's
+ * `restore` middleware profile keeps it from being captured itself.
+ *
+ * Lives under `cqrs/undo/` (not `core/store/`) because undo is a CQRS
+ * concern. The bus imports this store through its middleware, so the store
+ * gets the bus from {@link connectHistory} and does not import it.
+ */
+export const useHistoryStore = create<HistoryState>((set, get) => ({
+  past: [],
+  future: [],
+  canUndo: false,
+  canRedo: false,
+
+  push: (layout, commandType = 'unknown', selection, details) => {
+    set((state) => {
+      const entry: HistoryEntry = { layout, commandType, selection, ...details };
+      const newPast = [...state.past, entry];
+      if (newPast.length > CONSTRAINTS.UNDO_LIMIT) {
+        newPast.shift();
+      }
+      return {
+        past: newPast,
+        future: [], // Clear future on new action
+        canUndo: true,
+        canRedo: false,
+      };
+    });
+  },
+
+  undo: () => {
+    const { past } = get();
+    if (past.length === 0) return;
+    const restore = restorer();
+
+    const previousEntry = past[past.length - 1];
+    const reverse = entryForCurrentState(previousEntry);
+    const current = reverse.layout;
+    const { layout: previous, commandType, commandCount } = previousEntry;
+
+    set((state) => ({
+      past: state.past.slice(0, -1),
+      future: [reverse, ...state.future],
+      canUndo: state.past.length > 1,
+      canRedo: true,
+    }));
+
+    restore({
+      layout: previous,
+      direction: 'undo',
+      selection: previousEntry.selection,
+      halfGridMode: previousEntry.halfGridMode,
+    });
+
+    // Show undo toast with action description
+    useToastStore.getState().addToast({
+      message: getStaticTranslation('undo.undid', {
+        action: describeEntry(commandType, commandCount),
+      }),
+      type: 'info',
+      duration: 2000,
+    });
+
+    // Track undo for ML telemetry
+    // previousLayout = state we're reverting TO, currentLayout = state we had BEFORE undo
+    mlTracking.trackUndoOp(previous, current);
+  },
+
+  redo: () => {
+    const { future } = get();
+    if (future.length === 0) return;
+    const restore = restorer();
+
+    const nextEntry = future[0];
+    const { layout: next, commandType, commandCount } = nextEntry;
+
+    set((state) => ({
+      past: [...state.past, entryForCurrentState(nextEntry)],
+      future: state.future.slice(1),
+      canUndo: true,
+      canRedo: state.future.length > 1,
+    }));
+
+    restore({
+      layout: next,
+      direction: 'redo',
+      selection: nextEntry.selection,
+      halfGridMode: nextEntry.halfGridMode,
+    });
+
+    // Show redo toast with action description
+    useToastStore.getState().addToast({
+      message: getStaticTranslation('undo.redid', {
+        action: describeEntry(commandType, commandCount),
+      }),
+      type: 'info',
+      duration: 2000,
+    });
+  },
+
+  clear: () => {
+    set({ past: [], future: [], canUndo: false, canRedo: false });
+  },
+}));

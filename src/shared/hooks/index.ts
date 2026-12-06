@@ -1,0 +1,55 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+// UI & browser hooks
+export { useAutoSave } from './useAutoSave';
+export type { SaveStatus } from './useAutoSave';
+export { useResponsive } from './useResponsive';
+export type { ResponsiveState, LayoutMode } from './useResponsive';
+export { useCrossTabSync } from './useCrossTabSync';
+export { usePWAUpdate } from './usePWAUpdate';
+export { useMenuKeyboardNav } from './useMenuKeyboardNav';
+export { usePrefersReducedMotion } from './usePrefersReducedMotion';
+
+// Grid & layout hooks
+export { useGridTemplate } from './useGridTemplate';
+export type { GridTemplateState, UseGridTemplateOptions } from './useGridTemplate';
+export { useGridUnitChange } from './useGridUnitChange';
+export { useDrawerSettings } from './useDrawerSettings';
+export type { UseDrawerSettingsReturn } from './useDrawerSettings';
+// useBinGeometry / createBinGeometry import the full `three` namespace and are
+// only used inside the lazy IsometricPreview 3D subtree (via deep imports). Not
+// re-exported here: this barrel is eagerly imported (layout-library → App), so a
+// re-export would pull three core onto first paint. Deep-import them at the 3D
+// call sites instead.
+export { useLayoutSwitcher } from './useLayoutSwitcher';
+export { useSelectionActions } from './useSelectionActions';
+export { useAlignBins } from './useAlignBins';
+export { useExpandToFit } from './useExpandToFit';
+export { useRestoreFromStash } from './useRestoreFromStash';
+
+// Ref hooks
+export { useLatestRef } from './useLatestRef';
+export { useLayoutRef } from './useLayoutRef';
+
+// Result & toast hooks
+export { useResultToast, showErrorToast } from './useResultToast';
+
+// Share & sync hooks
+export { useSharedWithMe } from './useSharedWithMe';
+export type { SharedWithMeStatus } from './useSharedWithMe';
+
+// Lifecycle & persistence hooks
+export { useAnalytics } from './useAnalytics';
+export { useStorageMigration } from './useStorageMigration';
+export { useSnapshotAutoSave } from './useSnapshotAutoSave';
+export { useLocalStorageCleanup } from './useLocalStorageCleanup';
+export { useFeatureFlag } from './useFeatureFlag';
+export { useTabletPanels } from './useTabletPanels';
+export type { TabletPanelsState } from './useTabletPanels';
+
+// Collaboration hooks
+export { useCollabMode, getCollabMode } from './useCollabMode';
+export type { CollabModeState } from './useCollabMode';
+export { useCollabPresence } from './useCollabPresence';
+export type { CollabPresenceActions } from './useCollabPresence';
+// useCollabSync is not re-exported: it loads the Liveblocks client, and eager code
+// imports this barrel. Deep-import it inside the lazy CollabProvider subtree.

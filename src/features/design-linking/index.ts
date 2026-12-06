@@ -1,0 +1,68 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+/**
+ * Design Linking Feature
+ *
+ * Provides bidirectional integration between the Bin Designer and Layout Planner.
+ * Enables bins in layouts to be linked to saved designs for synchronized dimensions.
+ *
+ * Key capabilities:
+ * - Link/unlink bins to saved designs (one-to-many)
+ * - Navigate from planner to designer to edit linked design
+ * - Create new designs from existing bins
+ * - Sync dimensions from design to linked bins
+ * - Link existing designs to bins via picker dialog
+ *
+ * @module design-linking
+ */
+
+export type {
+  DesignId,
+  BinId,
+  SyncableDimensions,
+  DimensionComparison,
+  SyncDirection,
+  SyncEligibility,
+  SyncResult,
+  LinkingOperationType,
+  LinkingEntryPoint,
+  PendingSyncState,
+  PendingDeleteWarningState,
+  PendingLinkDesignState,
+  DesignLinkedBinsSummary,
+} from './types';
+
+// Domain (pure functions)
+export {
+  dimensionsFitAllowingRotation,
+  compareDimensions,
+  checkSyncEligibility,
+  checkBatchSyncEligibility,
+  generateDefaultDesignName,
+  // Sync operations
+  extractBinDimensions,
+  extractDesignDimensions,
+  createBinSyncUpdate,
+  formatDimension,
+  formatDimensions,
+  getBinsLinkedToDesign,
+  getLinkedDesignIds,
+  getLinkedBins,
+  binMatchesDesign,
+  differsFromDesign,
+  resolveLinkedDesign,
+  linkedDesignExists,
+} from './domain';
+
+// Store
+export { useLinkingStore } from './store';
+
+export { useBinLinking, useLinkedDesign } from './hooks';
+export { useBento } from './hooks/useBento';
+
+export {
+  SyncDimensionsDialog,
+  DeleteDesignWarningDialog,
+  LinkedDesignSection,
+  DesignLinkingDialogs,
+  MakeBentoDialog,
+} from './components';

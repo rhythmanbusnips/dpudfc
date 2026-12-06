@@ -1,0 +1,181 @@
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { act, fireEvent, render } from '@testing-library/react';
+import { BinScrollPanel } from './BinScrollPanel';
+import { useDesignerStore } from '@/features/bin-designer/store';
+import { DESIGNER_SETTINGS } from '@/features/bin-designer/settingsManifest';
+import { DEFAULT_BIN_PARAMS, DEFAULT_UI_STATE } from '@/features/bin-designer/constants';
+
+vi.mock('@/i18n', async () => await import('@/test/mocks/i18nEcho'));
+
+describe('BinScrollPanel', () => {
+  beforeEach(() => {
+    useDesignerStore.setState({
+      params: { ...DEFAULT_BIN_PARAMS },
+      ui: { ...DEFAULT_UI_STATE },
+    });
+  });
+
+  it('shows the six groups, top to bottom', () => {
+    const { getAllByRole } = render(<BinScrollPanel frame="plain" />);
+    const headers = getAllByRole('button')
+      .map((b) => b.getAttribute('aria-label') ?? b.textContent ?? '')
+      .filter((name) => /^binDesigner\.group\.[a-z]+$/.test(name));
+    expect(headers).toEqual(
+      ['shape', 'top', 'interior', 'base', 'text', 'appearance'].map(
+        (g) => `binDesigner.group.${g}`
+      )
+    );
+  });
+
+  it('links every group header to its docs page', () => {
+    const { container } = render(<BinScrollPanel frame="plain" />);
+    const bands = Array.from(container.querySelectorAll('[data-variant="band"]'));
+    for (const band of bands) {
+      expect(band.querySelector('a[href^="/docs/designer/"]')).not.toBeNull();
+    }
+  });
+
+  it('sets every group header as a band, apart from its sub-headers', () => {
+    const { container } = render(<BinScrollPanel frame="plain" />);
+    expect(container.querySelectorAll('[data-variant="band"]')).toHaveLength(6);
+    expect(container.querySelectorAll('[data-variant="default"]')).toHaveLength(0);
+  });
+
+  it('reads down the part: dimensions first, then top, interior, base, text, appearance', () => {
+    const { container } = render(<BinScrollPanel frame="plain" />);
+    const targets = Array.from(container.querySelectorAll('[data-help-target]')).map((el) =>
+      el.getAttribute('data-help-target')
+    );
+    const order = [
+      'bd-dimensions',
+      'bd-wall-cutouts',
+      'bd-handles',
+      'bd-pull-tab',
+      'bd-top-rim',
+      'bd-lid',
+      'bd-interior',
+      'bd-base',
+      'bd-wall-text',
+      'bd-floor-text',
+      'bd-wall-style',
+      'bd-colors',
+    ];
+    const positions = order.map((target) => targets.indexOf(target));
+    expect(
+      positions.every((p) => p >= 0),
+      `present in ${targets.join()}`
+    ).toBe(true);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+  });
+
+  it('shows print fit but keeps split out of the scroll until the bin overflows the bed', () => {
+    const { container } = render(<BinScrollPanel frame="plain" />);
+    expect(container.querySelector('[data-help-target="bd-print-fit"]')).not.toBeNull();
+    expect(container.textContent).not.toContain('binDesigner.splitToFitBed');
+  });
+
+  it('hides typography until the design carries text', () => {
+    const { container } = render(<BinScrollPanel frame="plain" />);
+    expect(container.querySelector('[data-help-target="bd-type"]')).toBeNull();
+  });
+
+  it('opens the group that the settings manifest names for a help-jump target', () => {
+    const { getByRole } = render(<BinScrollPanel frame="plain" />);
+    const entry = DESIGNER_SETTINGS.find((e) => e.controlId === 'bd-floor-text');
+    expect(entry?.group).toBe('text');
+    const header = getByRole('button', { name: 'binDesigner.group.text' });
+    fireEvent.click(header);
+    expect(header).toHaveAttribute('aria-expanded', 'false');
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('help-jump:binDesigner', { detail: { controlId: 'bd-floor-text' } })
+      );
+    });
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('opens Text for a help jump to wall text', () => {
+    const { getByRole } = render(<BinScrollPanel frame="plain" />);
+    const header = getByRole('button', { name: 'binDesigner.group.text' });
+    fireEvent.click(header);
+    expect(header).toHaveAttribute('aria-expanded', 'false');
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('help-jump:binDesigner', { detail: { controlId: 'bd-wall-text' } })
+      );
+    });
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('sends an old physical-units link to Dimensions', () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const { getByRole, container } = render(<BinScrollPanel frame="plain" />);
+    const header = getByRole('button', { name: 'binDesigner.group.shape' });
+    fireEvent.click(header);
+    expect(header).toHaveAttribute('aria-expanded', 'false');
+    const jumps: string[] = [];
+    const record = (e: Event) =>
+      jumps.push((e as CustomEvent<{ controlId: string }>).detail.controlId);
+    window.addEventListener('help-jump:binDesigner', record);
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('help-jump:binDesigner:finishing', {
+          detail: { controlId: 'bd-physical-units' },
+        })
+      );
+    });
+    window.removeEventListener('help-jump:binDesigner', record);
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+    expect(jumps).toContain('bd-dimensions');
+    expect(container.querySelector('[data-help-target="bd-physical-units"]')).toBeNull();
+  });
+
+  it('opens Shape for a help jump to the handles', () => {
+    const { getByRole } = render(<BinScrollPanel frame="plain" />);
+    const header = getByRole('button', { name: 'binDesigner.group.shape' });
+    fireEvent.click(header);
+    expect(header).toHaveAttribute('aria-expanded', 'false');
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('help-jump:binDesigner', { detail: { controlId: 'bd-handles' } })
+      );
+    });
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('opens Top for a help jump on the lid surface', () => {
+    const { getByRole } = render(<BinScrollPanel frame="plain" />);
+    const header = getByRole('button', { name: 'binDesigner.group.top' });
+    fireEvent.click(header);
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('help-jump:binDesigner:lid', { detail: { controlId: 'bd-lid' } })
+      );
+    });
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('opens Text for a help jump on the text surface', () => {
+    const { getByRole } = render(<BinScrollPanel frame="plain" />);
+    const header = getByRole('button', { name: 'binDesigner.group.text' });
+    fireEvent.click(header);
+    expect(header).toHaveAttribute('aria-expanded', 'false');
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('help-jump:binDesigner:text', { detail: { controlId: 'bd-floor-text' } })
+      );
+    });
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('shows typography once the design carries text', () => {
+    useDesignerStore.setState({
+      params: {
+        ...DEFAULT_BIN_PARAMS,
+        compartments: { ...DEFAULT_BIN_PARAMS.compartments, compartmentTexts: ['A'] },
+      },
+    });
+    const { container } = render(<BinScrollPanel frame="plain" />);
+    expect(container.querySelector('[data-help-target="bd-type"]')).not.toBeNull();
+  });
+});

@@ -1,0 +1,1639 @@
+{
+  // oxlint runs every lint rule but one. i18next/no-literal-string reads TypeScript
+  // types, which oxlint does not give to JS plugins, so it stays in eslint.config.js.
+  // An override replaces a rule's options (it does not merge them), and a later
+  // override wins. So each override that sets no-restricted-imports or
+  // local/restricted-syntax repeats the React.lazy guard of the first override.
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  // import/no-cycle reports nothing when only its override names the plugin.
+  "plugins": ["import"],
+  "jsPlugins": ["./eslint-rules/local-plugin.js", "eslint-plugin-boundaries"],
+  // Each rule is listed by name in the overrides, so no default category adds rules.
+  "categories": {
+    "correctness": "off"
+  },
+  "options": {
+    "typeAware": true,
+    "reportUnusedDisableDirectives": "warn",
+    // eslint-disable comments belong to ESLint's i18n rule, which oxlint does not run.
+    "respectEslintDisableDirectives": false
+  },
+  "env": {
+    "builtin": true
+  },
+  "settings": {
+    "import/resolver": {
+      "typescript": {
+        "alwaysTryTypes": true
+      }
+    },
+    // A feature's domain.ts is its React-free entry for the agent tools, which run in
+    // a Vercel function. It stays part of its feature, so the cross-feature rules
+    // cover it; the policies select it by category.
+    "boundaries/files": [
+      {
+        "category": "domain",
+        "pattern": "src/features/*/domain.ts"
+      }
+    ],
+    // Whole-folder patterns (not `src/core/*`): with subfolder globs, a file directly
+    // at a layer root (such as src/core/types.ts) belongs to no element, and its
+    // imports escape every policy.
+    // Do not set boundaries/dependency-nodes. The default reads import, export,
+    // require and dynamicImport. A pinned list named the old value `dynamic-import`,
+    // which the plugin ignored after it renamed the node, so dynamic imports escaped
+    // the rule.
+    "boundaries/elements": [
+      // The agent tool layer, bundled for api/ by scripts/build-agent-server.ts. Each
+      // part is its own element, before the catch-all for server.ts, so each can hold
+      // its own rules.
+      {
+        "type": "agent-contract",
+        "pattern": ["src/agent/contract"]
+      },
+      {
+        "type": "agent-tools",
+        "pattern": ["src/agent/tools"]
+      },
+      {
+        "type": "agent-client",
+        "pattern": ["src/agent/client"]
+      },
+      // Tool handlers that run in the reader's browser, on data that they hold.
+      {
+        "type": "agent-reader",
+        "pattern": ["src/agent/reader"]
+      },
+      // The engines that check a set of setting changes. They hold no data and read
+      // none, so the browser handlers and the server tools both load them.
+      {
+        "type": "agent-changes",
+        "pattern": ["src/agent/changes"]
+      },
+      {
+        "type": "agent",
+        "pattern": ["src/agent"]
+      },
+      {
+        "type": "core",
+        "pattern": ["src/core"]
+      },
+      {
+        "type": "shared",
+        "pattern": ["src/shared"]
+      },
+      {
+        "type": "design-system",
+        "pattern": ["src/design-system"]
+      },
+      {
+        "type": "feature",
+        "pattern": ["src/features/*"],
+        "capture": ["featureName"]
+      },
+      {
+        "type": "shell",
+        "pattern": ["src/shell"]
+      },
+      {
+        "type": "i18n",
+        "pattern": ["src/i18n"]
+      },
+      {
+        "type": "test-infra",
+        "pattern": ["src/test"]
+      }
+    ]
+  },
+  "overrides": [
+    {
+      "files": ["**/*.{ts,tsx}"],
+      "plugins": ["typescript", "react", "jsx-a11y"],
+      "env": {
+        "es2020": true,
+        "browser": true
+      },
+      "rules": {
+        "eqeqeq": ["error", "always"],
+        "for-direction": "error",
+        "jsx-a11y/alt-text": "error",
+        "jsx-a11y/anchor-has-content": "error",
+        "jsx-a11y/anchor-is-valid": "error",
+        "jsx-a11y/aria-activedescendant-has-tabindex": "error",
+        "jsx-a11y/aria-props": "error",
+        "jsx-a11y/aria-proptypes": "error",
+        "jsx-a11y/aria-role": "error",
+        "jsx-a11y/aria-unsupported-elements": "error",
+        "jsx-a11y/autocomplete-valid": "error",
+        "jsx-a11y/click-events-have-key-events": "error",
+        "jsx-a11y/heading-has-content": "error",
+        "jsx-a11y/html-has-lang": "error",
+        "jsx-a11y/iframe-has-title": "error",
+        "jsx-a11y/img-redundant-alt": "error",
+        "jsx-a11y/interactive-supports-focus": [
+          "error",
+          {
+            "tabbable": [
+              "button",
+              "checkbox",
+              "link",
+              "searchbox",
+              "spinbutton",
+              "switch",
+              "textbox"
+            ]
+          }
+        ],
+        "jsx-a11y/label-has-associated-control": "error",
+        "jsx-a11y/media-has-caption": "error",
+        "jsx-a11y/mouse-events-have-key-events": "error",
+        "jsx-a11y/no-access-key": "error",
+        "jsx-a11y/no-autofocus": "error",
+        "jsx-a11y/no-distracting-elements": "error",
+        "jsx-a11y/no-interactive-element-to-noninteractive-role": [
+          "error",
+          {
+            "tr": ["none", "presentation"],
+            "canvas": ["img"]
+          }
+        ],
+        "jsx-a11y/no-noninteractive-element-interactions": [
+          "error",
+          {
+            "handlers": [
+              "onClick",
+              "onError",
+              "onLoad",
+              "onMouseDown",
+              "onMouseUp",
+              "onKeyPress",
+              "onKeyDown",
+              "onKeyUp"
+            ],
+            "alert": ["onKeyUp", "onKeyDown", "onKeyPress"],
+            "body": ["onError", "onLoad"],
+            "dialog": ["onKeyUp", "onKeyDown", "onKeyPress"],
+            "iframe": ["onError", "onLoad"],
+            "img": ["onError", "onLoad"]
+          }
+        ],
+        "jsx-a11y/no-noninteractive-element-to-interactive-role": [
+          "error",
+          {
+            "ul": ["listbox", "menu", "menubar", "radiogroup", "tablist", "tree", "treegrid"],
+            "ol": ["listbox", "menu", "menubar", "radiogroup", "tablist", "tree", "treegrid"],
+            "li": [
+              "menuitem",
+              "menuitemradio",
+              "menuitemcheckbox",
+              "option",
+              "row",
+              "tab",
+              "treeitem"
+            ],
+            "table": ["grid"],
+            "td": ["gridcell"],
+            "fieldset": ["radiogroup", "presentation"]
+          }
+        ],
+        "jsx-a11y/no-noninteractive-tabindex": [
+          "error",
+          {
+            "tags": [],
+            "roles": ["tabpanel"],
+            "allowExpressionValues": true
+          }
+        ],
+        // role="list" on <ul> is not redundant in practice: Safari/iOS VoiceOver removes
+        // list semantics once list-style:none applies.
+        "jsx-a11y/no-redundant-roles": [
+          "error",
+          {
+            "ul": ["list"]
+          }
+        ],
+        "jsx-a11y/no-static-element-interactions": [
+          "error",
+          {
+            "allowExpressionValues": true,
+            "handlers": [
+              "onClick",
+              "onMouseDown",
+              "onMouseUp",
+              "onKeyPress",
+              "onKeyDown",
+              "onKeyUp"
+            ]
+          }
+        ],
+        "jsx-a11y/role-has-required-aria-props": "error",
+        "jsx-a11y/role-supports-aria-props": "error",
+        "jsx-a11y/scope": "error",
+        "jsx-a11y/tabindex-no-positive": "error",
+        // Catch chunk-init capture hazards (#1466, #1558).
+        "local/no-init-time-imported-call": "error",
+        "local/restricted-syntax": [
+          "error",
+          {
+            "selector": "CallExpression[callee.type=\"MemberExpression\"][callee.property.name=\"lazy\"][callee.object.name=\"React\"]",
+            "message": "Use lazyWithRetry() from @/shared/utils/lazyWithRetry instead of React.lazy() — raw lazy() leaks chunk-load failures to PostHog as unhandled rejections."
+          }
+        ],
+        "max-lines": [
+          "warn",
+          {
+            "max": 500,
+            "skipBlankLines": true,
+            "skipComments": true
+          }
+        ],
+        "no-array-constructor": "error",
+        "no-async-promise-executor": "error",
+        "no-case-declarations": "error",
+        "no-compare-neg-zero": "error",
+        "no-cond-assign": "error",
+        "no-console": [
+          "warn",
+          {
+            "allow": ["warn", "error"]
+          }
+        ],
+        "no-constant-binary-expression": "error",
+        "no-constant-condition": "error",
+        "no-control-regex": "error",
+        "no-debugger": "error",
+        "no-delete-var": "error",
+        "no-dupe-else-if": "error",
+        "no-duplicate-case": "error",
+        "no-empty": "error",
+        "no-empty-character-class": "error",
+        "no-empty-pattern": "error",
+        "no-empty-static-block": "error",
+        "no-ex-assign": "error",
+        "no-extra-boolean-cast": "error",
+        "no-fallthrough": "error",
+        "no-global-assign": "error",
+        "no-invalid-regexp": "error",
+        "no-irregular-whitespace": "error",
+        "no-loss-of-precision": "error",
+        "no-misleading-character-class": "error",
+        "no-nonoctal-decimal-escape": "error",
+        "no-prototype-builtins": "error",
+        "no-regex-spaces": "error",
+        // Two rules cover the two shapes of a raw lazy() (#1703): `import { lazy } from
+        // 'react'` here (it follows the module graph, so a local `lazy` is not flagged),
+        // and `React.lazy(...)` in local/restricted-syntax.
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "react",
+                "importNames": ["lazy"],
+                "message": "Use lazyWithRetry() from @/shared/utils/lazyWithRetry instead of React.lazy() — raw lazy() leaks chunk-load failures to PostHog as unhandled rejections."
+              }
+            ]
+          }
+        ],
+        "no-self-assign": "error",
+        "no-shadow-restricted-names": "error",
+        "no-sparse-arrays": "error",
+        "no-unassigned-vars": "error",
+        "no-unexpected-multiline": "error",
+        "no-unsafe-finally": "error",
+        "no-unsafe-optional-chaining": "error",
+        "no-unused-expressions": "error",
+        "no-unused-labels": "error",
+        "no-unused-private-class-members": "error",
+        "no-unused-vars": [
+          "error",
+          {
+            "argsIgnorePattern": "^_",
+            "varsIgnorePattern": "^_"
+          }
+        ],
+        "no-useless-assignment": "error",
+        "no-useless-backreference": "error",
+        "no-useless-catch": "error",
+        "no-useless-constructor": "error",
+        "no-useless-escape": "error",
+        "no-var": "error",
+        "prefer-const": "error",
+        "prefer-rest-params": "error",
+        "prefer-spread": "error",
+        "preserve-caught-error": "error",
+        "react/error-boundaries": "error",
+        "react/exhaustive-deps": "error",
+        "react/globals": "error",
+        "react/immutability": "error",
+        "react/incompatible-library": "warn",
+        "react/only-export-components": [
+          "error",
+          {
+            "allowConstantExport": true,
+            "allowCompoundComponents": true
+          }
+        ],
+        "react/preserve-manual-memoization": "error",
+        "react/purity": "error",
+        "react/refs": "error",
+        "react/rules-of-hooks": "error",
+        "react/set-state-in-effect": "error",
+        "react/set-state-in-render": "error",
+        "react/static-components": "error",
+        "react/unsupported-syntax": "warn",
+        "react/use-memo": "error",
+        "require-yield": "error",
+        "typescript/await-thenable": "error",
+        "typescript/ban-ts-comment": [
+          "error",
+          {
+            "minimumDescriptionLength": 10
+          }
+        ],
+        "typescript/consistent-type-imports": [
+          "error",
+          {
+            "prefer": "type-imports",
+            "fixStyle": "separate-type-imports"
+          }
+        ],
+        "typescript/no-array-delete": "error",
+        "typescript/no-base-to-string": "error",
+        "typescript/no-deprecated": "warn",
+        "typescript/no-duplicate-enum-values": "error",
+        "typescript/no-duplicate-type-constituents": "error",
+        "typescript/no-dynamic-delete": "error",
+        "typescript/no-empty-object-type": "error",
+        "typescript/no-explicit-any": "error",
+        "typescript/no-extra-non-null-assertion": "error",
+        "typescript/no-extraneous-class": "error",
+        "typescript/no-floating-promises": "error",
+        "typescript/no-for-in-array": "error",
+        "typescript/no-generated-empty-object-type": "error",
+        "typescript/no-implied-eval": "error",
+        "typescript/no-invalid-void-type": "error",
+        "typescript/no-misused-new": "error",
+        "typescript/no-misused-promises": [
+          "error",
+          {
+            "checksVoidReturn": {
+              "attributes": false
+            }
+          }
+        ],
+        "typescript/no-misused-spread": "error",
+        "typescript/no-mixed-enums": "error",
+        "typescript/no-namespace": "error",
+        "typescript/no-non-null-asserted-nullish-coalescing": "error",
+        "typescript/no-non-null-asserted-optional-chain": "error",
+        "typescript/no-non-null-assertion": "error",
+        "typescript/no-redundant-type-constituents": "error",
+        "typescript/no-require-imports": "error",
+        "typescript/no-this-alias": "error",
+        "typescript/no-unnecessary-boolean-literal-compare": "warn",
+        "typescript/no-unnecessary-condition": "error",
+        "typescript/switch-exhaustiveness-check": [
+          "error",
+          {
+            "considerDefaultExhaustiveForUnions": true
+          }
+        ],
+        "typescript/no-unnecessary-template-expression": "error",
+        "typescript/no-unnecessary-type-arguments": "warn",
+        "typescript/no-unnecessary-type-assertion": "error",
+        "typescript/no-unnecessary-type-constraint": "error",
+        "typescript/no-unnecessary-type-conversion": "error",
+        "typescript/no-unnecessary-type-parameters": "warn",
+        "typescript/no-unsafe-argument": "warn",
+        "typescript/no-unsafe-assignment": "warn",
+        "typescript/no-unsafe-call": "warn",
+        "typescript/no-unsafe-class-instance-assignment": "error",
+        "typescript/no-unsafe-declaration-merging": "error",
+        "typescript/no-unsafe-enum-assignment": "error",
+        "typescript/no-unsafe-enum-comparison": "error",
+        "typescript/no-unsafe-function-type": "error",
+        "typescript/no-unsafe-member-access": "warn",
+        "typescript/no-unsafe-return": "warn",
+        "typescript/no-unsafe-unary-minus": "error",
+        "typescript/no-useless-default-assignment": "error",
+        "typescript/no-wrapper-object-types": "error",
+        "typescript/only-throw-error": "error",
+        "typescript/prefer-as-const": "error",
+        "typescript/prefer-literal-enum-member": "error",
+        "typescript/prefer-namespace-keyword": "error",
+        "typescript/prefer-promise-reject-errors": "error",
+        "typescript/prefer-reduce-type-parameter": "error",
+        "typescript/prefer-return-this-type": "error",
+        "typescript/related-getter-setter-pairs": "error",
+        "typescript/require-await": "error",
+        "typescript/restrict-plus-operands": [
+          "error",
+          {
+            "allowNumberAndString": true
+          }
+        ],
+        "typescript/restrict-template-expressions": [
+          "error",
+          {
+            "allowNumber": true,
+            "allowBoolean": true
+          }
+        ],
+        "typescript/return-await": ["error", "error-handling-correctness-only"],
+        "typescript/triple-slash-reference": "error",
+        "typescript/unbound-method": "error",
+        "typescript/unified-signatures": "error",
+        "typescript/use-unknown-in-catch-callback-variable": "error",
+        "use-isnan": "error",
+        "valid-typeof": "error"
+      }
+    },
+    // Layer rules. core/ -> shared/ is allowed: several core/storage/* modules use
+    // shared utilities and analytics. shell/ composes features, and a feature never
+    // reaches back into it. Shell UI inside a feature's tree (the mobile grid toolbar,
+    // collab overlays) arrives through slot props.
+    // This is a stricter superset of scripts/check-module-boundaries.sh: it also reads
+    // exports, require calls and dynamic imports.
+    // The shared -> feature edge is open here. The src/shared no-restricted-imports
+    // override closes it, except for the files that predate it.
+    {
+      "files": ["src/**/*.{ts,tsx}"],
+      "excludeFiles": ["**/*.test.{ts,tsx}", "**/test/**/*.{ts,tsx}"],
+      "rules": {
+        "boundaries/dependencies": [
+          "error",
+          {
+            "default": "allow",
+            "policies": [
+              {
+                "from": {
+                  "element": {
+                    "type": "feature"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "feature"
+                  }
+                },
+                "allow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature",
+                        "captured": {
+                          "featureName": "{{ from.captured.featureName }}"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              // Exception: design-linking -> bin-designer (integration layer).
+              {
+                "from": {
+                  "element": {
+                    "type": "feature",
+                    "captured": {
+                      "featureName": "design-linking"
+                    }
+                  }
+                },
+                "allow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature",
+                        "captured": {
+                          "featureName": "bin-designer"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              // Exception: bin-inspector -> design-linking (lazy-loaded linked design section).
+              {
+                "from": {
+                  "element": {
+                    "type": "feature",
+                    "captured": {
+                      "featureName": "bin-inspector"
+                    }
+                  }
+                },
+                "allow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature",
+                        "captured": {
+                          "featureName": "design-linking"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              // Exception: bin-inspector -> bin-recommender (lazy-loaded size suggestion).
+              {
+                "from": {
+                  "element": {
+                    "type": "feature",
+                    "captured": {
+                      "featureName": "bin-inspector"
+                    }
+                  }
+                },
+                "allow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature",
+                        "captured": {
+                          "featureName": "bin-recommender"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              // Exception: layers -> design-linking (lazy-loaded Make Bento dialog).
+              {
+                "from": {
+                  "element": {
+                    "type": "feature",
+                    "captured": {
+                      "featureName": "layers"
+                    }
+                  }
+                },
+                "allow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature",
+                        "captured": {
+                          "featureName": "design-linking"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "core"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shell"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "feature"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shell"
+                      }
+                    }
+                  }
+                ]
+              },
+              // The agent layer runs in Vercel functions, so it stays free of the UI. Tools reach
+              // a feature only through its React-free domain.ts. The client is the Ask AI
+              // session for both panels: it knows the wire contract and nothing else.
+              {
+                "from": {
+                  "element": {
+                    "type": "agent-contract"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shell"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "design-system"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "i18n"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-tools"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-client"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-reader"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-changes"
+                      }
+                    }
+                  }
+                ]
+              },
+              // The change engines go into the server bundle, so they reach no feature and no
+              // browser handler. A feature's rules come in as an argument.
+              {
+                "from": {
+                  "element": {
+                    "type": "agent-changes"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shell"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "design-system"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "i18n"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-tools"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-client"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-reader"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent"
+                      }
+                    }
+                  }
+                ]
+              },
+              // The browser reads see the reader's data, so the server bundle never takes them:
+              // the server gets only their schemas and formats, from the contract.
+              {
+                "from": {
+                  "element": {
+                    "type": "agent-reader"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shell"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "design-system"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "i18n"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-tools"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-client"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "agent-tools"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-reader"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shell"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "design-system"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "i18n"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-client"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "agent-tools"
+                  }
+                },
+                "allow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      },
+                      "file": {
+                        "categories": "domain"
+                      }
+                    }
+                  }
+                ]
+              },
+              // A domain.ts can hold server-only weight, such as the bin recommender's model, so
+              // the app shell never reaches one, and one never reaches the UI.
+              {
+                "from": {
+                  "element": {
+                    "type": "feature"
+                  },
+                  "file": {
+                    "categories": "domain"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shell"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "design-system"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "i18n"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "shell"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      },
+                      "file": {
+                        "categories": "domain"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "agent-client"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-reader"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "core"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shared"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shell"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "design-system"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "i18n"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-tools"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-changes"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "agent"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-reader"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shell"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "design-system"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "i18n"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-client"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "core"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-contract"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-reader"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-tools"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-client"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-changes"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "shared"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-contract"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-reader"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-tools"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-client"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-changes"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "feature"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-tools"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "from": {
+                  "element": {
+                    "type": "shell"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent-tools"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "agent"
+                      }
+                    }
+                  }
+                ]
+              },
+              // UI primitives take strings through props and never read translations, so i18n
+              // is in the disallow list with the app layers.
+              {
+                "from": {
+                  "element": {
+                    "type": "design-system"
+                  }
+                },
+                "disallow": [
+                  {
+                    "to": {
+                      "element": {
+                        "type": "feature"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shell"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "i18n"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "shared"
+                      }
+                    }
+                  },
+                  {
+                    "to": {
+                      "element": {
+                        "type": "core"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    // Bin dimensions come from binDimensions(params), which reads params.gridUnitMm and
+    // params.heightUnitMm. Arithmetic on the spec constants locks the math to
+    // 42mm/7mm when the user sets a custom unit (#1809). Scenario fixtures are on the
+    // spec by design.
+    {
+      "files": ["src/**/*.{ts,tsx}"],
+      "excludeFiles": [
+        "**/*.test.{ts,tsx}",
+        "**/test/**/*.{ts,tsx}",
+        "**/scenarios/**/*.{ts,tsx}",
+        "**/__kernel-tests__/**/*.{ts,tsx}",
+        "src/shared/utils/binDimensions.ts",
+        "src/shared/printSettings/gridfinityGeometry.ts"
+      ],
+      "rules": {
+        "local/restricted-syntax": [
+          "error",
+          {
+            "selector": "CallExpression[callee.type=\"MemberExpression\"][callee.property.name=\"lazy\"][callee.object.name=\"React\"]",
+            "message": "Use lazyWithRetry() from @/shared/utils/lazyWithRetry instead of React.lazy() — raw lazy() leaks chunk-load failures to PostHog as unhandled rejections."
+          },
+          {
+            "selector": "BinaryExpression > MemberExpression[object.name='GRIDFINITY'][property.name='GRID_SIZE']",
+            "message": "Do not multiply/divide GRIDFINITY.GRID_SIZE directly — use binDimensions(params) (or thread params.gridUnitMm through) so the math tracks the user-configured grid unit. See src/shared/utils/binDimensions.ts."
+          },
+          {
+            "selector": "BinaryExpression > MemberExpression[object.name='GRIDFINITY'][property.name='HEIGHT_UNIT']",
+            "message": "Do not multiply/divide GRIDFINITY.HEIGHT_UNIT directly — use binDimensions(params) (or thread params.heightUnitMm through) so the math tracks the user-configured height unit. See src/shared/utils/binDimensions.ts."
+          },
+          {
+            "selector": "BinaryExpression > MemberExpression[object.name='GRIDFINITY_SPEC'][property.name='GRID_SIZE']",
+            "message": "Do not multiply/divide GRIDFINITY_SPEC.GRID_SIZE directly — thread the per-layout gridUnitMm through instead. See src/shared/utils/binDimensions.ts."
+          },
+          {
+            "selector": "BinaryExpression > MemberExpression[object.name='GRIDFINITY_SPEC'][property.name='HEIGHT_UNIT']",
+            "message": "Do not multiply/divide GRIDFINITY_SPEC.HEIGHT_UNIT directly — thread the per-layout heightUnitMm through instead. See src/shared/utils/binDimensions.ts."
+          }
+        ]
+      }
+    },
+    // Shared code never imports a feature (src/shared/.greptile/rules.md). The
+    // boundaries policy leaves shared -> feature open, so this override holds the line.
+    {
+      "files": ["src/shared/**/*.{ts,tsx}"],
+      // Tests, and the shared files that imported a feature before this rule. The
+      // list only shrinks: remove a file once it stops importing a feature.
+      "excludeFiles": [
+        "**/*.test.{ts,tsx}",
+        "**/test/**/*.{ts,tsx}",
+        "src/shared/components/AppVersionButton/AppVersionButton.tsx",
+        "src/shared/constants/bin.ts",
+        "src/shared/constants/lidKeepout.ts",
+        "src/shared/constraints/rules.ts",
+        "src/shared/generation/bridge.ts",
+        "src/shared/generation/directMesh.ts",
+        "src/shared/generation/export.ts",
+        "src/shared/generation/floorPatternMetrics.ts",
+        "src/shared/generation/splitUtils.ts",
+        "src/shared/generation/wallPatternMetrics.ts",
+        "src/shared/hooks/useDrawerCeiling.ts",
+        "src/shared/hooks/useLabelPlateCounts.ts",
+        "src/shared/hooks/useLinkedDesignDividers.ts",
+        "src/shared/hooks/useLinkedDesignKinds.ts",
+        "src/shared/hooks/useLinkedDesignMeshes.ts",
+        "src/shared/hooks/useLinkedDesignOverhangs.ts",
+        "src/shared/items/bin/descriptor.ts",
+        "src/shared/printSettings/assembledHeight.ts",
+        "src/shared/sync/syncAdapters.ts",
+        "src/shared/types/bin.ts",
+        "src/shared/types/generation.ts",
+        "src/shared/utils/communityPrintCost.ts",
+        "src/shared/utils/cutoutArray.ts",
+        "src/shared/utils/cutoutRepeatDetect.ts",
+        "src/shared/utils/detachableFeetPlan.ts",
+        "src/shared/utils/floorTextHost.ts",
+        "src/shared/utils/handleCutoutClip.ts",
+        "src/shared/utils/hingeLidPlan.ts",
+        "src/shared/utils/labelTabPlan.ts",
+        "src/shared/utils/lidCutoutPlan.ts",
+        "src/shared/utils/lidInteriorRelief.ts",
+        "src/shared/utils/scoopCalculations.ts",
+        "src/shared/utils/slideLidCatch.ts",
+        "src/shared/utils/slideLidPlan.ts"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "react",
+                "importNames": ["lazy"],
+                "message": "Use lazyWithRetry() from @/shared/utils/lazyWithRetry instead of React.lazy()."
+              }
+            ],
+            "patterns": [
+              {
+                "group": ["@/features/*", "@/features/*/**", "@/features/**"],
+                "message": "Shared code must not import a feature. Register the feature state through a seam in src/shell/registrations/, pass it in as props, or move the code into the feature."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    // The designer's 3D canvas draws the design that a displayed-design provider
+    // gives it, which is how a preview canvas draws a proposed design. A direct store
+    // read in these files would draw the live design in the preview.
+    {
+      "files": [
+        "src/features/bin-designer/components/preview/**/*.{ts,tsx}",
+        "src/features/bin-designer/components/PreviewCanvas/**/*.{ts,tsx}",
+        "src/features/bin-designer/hooks/useZoneColoredMesh.ts",
+        "src/features/bin-designer/hooks/useAssembledHeight.ts",
+        "src/features/bin-designer/hooks/useActiveColorZones.ts"
+      ],
+      "excludeFiles": ["**/*.test.{ts,tsx}"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "react",
+                "importNames": ["lazy"],
+                "message": "Use lazyWithRetry() from @/shared/utils/lazyWithRetry instead of React.lazy()."
+              }
+            ],
+            "patterns": [
+              {
+                "group": [
+                  "@/features/bin-designer/store",
+                  "@/features/bin-designer/store/**",
+                  "@/features/bin-designer/store/*",
+                  "@/features/bin-designer/store/*/**",
+                  "**/store",
+                  "**/store/**",
+                  "**/store/*",
+                  "**/store/*/**"
+                ],
+                "importNames": ["useDesignerStore"],
+                "message": "The 3D canvas reads the design through useDisplayedDesigner or useGetDisplayed (store/displayedDesign), so a preview canvas draws the proposed design."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/features/design-linking/**/*.{ts,tsx}"],
+      "excludeFiles": ["**/*.test.{ts,tsx}"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "react",
+                "importNames": ["lazy"],
+                "message": "Use lazyWithRetry() from @/shared/utils/lazyWithRetry instead of React.lazy()."
+              }
+            ],
+            "patterns": [
+              {
+                "group": [
+                  "@/features/bin-designer/*",
+                  "@/features/bin-designer/*/**",
+                  "@/features/bin-designer/**"
+                ],
+                "message": "Import from @/features/bin-designer barrel only"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/features/bin-inspector/**/*.{ts,tsx}"],
+      "excludeFiles": ["**/*.test.{ts,tsx}"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "react",
+                "importNames": ["lazy"],
+                "message": "Use lazyWithRetry() from @/shared/utils/lazyWithRetry instead of React.lazy()."
+              }
+            ],
+            "patterns": [
+              {
+                "group": [
+                  "@/features/design-linking/*",
+                  "@/features/design-linking/*/**",
+                  "@/features/design-linking/**"
+                ],
+                "message": "Import from @/features/design-linking barrel only"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    // api/ cannot resolve the app's `@/` alias at runtime. App code reaches the
+    // functions only through the agent bundle (api/_lib/agent). The cross-boundary
+    // tests import both sides on purpose, to compare them.
+    {
+      "files": ["api/**/*.ts"],
+      "excludeFiles": ["api/**/*.crossBoundary.test.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "react",
+                "importNames": ["lazy"],
+                "message": "Use lazyWithRetry() from @/shared/utils/lazyWithRetry instead of React.lazy(): raw lazy() leaks chunk-load failures to PostHog as unhandled rejections."
+              }
+            ],
+            "patterns": [
+              {
+                "group": ["@/*", "@/*/**"],
+                "message": "api/ cannot import src/ at runtime. Export what you need from src/agent/server.ts and import it from api/_lib/agent."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    // Which module of an import cycle runs first depends on the entry point and on the
+    // bundler's chunks, so a cycle can read `undefined` in one build only. Types and
+    // dynamic imports are not part of that.
+    {
+      "files": ["src/**/*.{ts,tsx}", "api/**/*.ts"],
+      "plugins": ["import"],
+      "rules": {
+        "import/no-cycle": ["error", { "ignoreTypes": true }]
+      }
+    },
+    // Design system: compound components are valid exports.
+    {
+      "files": ["src/design-system/**/*.{ts,tsx}"],
+      "plugins": ["react"],
+      "rules": {
+        "react/only-export-components": "off"
+      }
+    },
+    {
+      "files": ["**/*.test.{ts,tsx}", "**/test/**/*.{ts,tsx}", "e2e/**/*.ts"],
+      "plugins": ["typescript"],
+      "rules": {
+        "max-lines": "off",
+        "typescript/no-explicit-any": "off",
+        "typescript/no-non-null-assertion": "off",
+        "typescript/no-unsafe-assignment": "off",
+        "typescript/no-unsafe-member-access": "off",
+        "typescript/no-unsafe-call": "off",
+        "typescript/no-unsafe-argument": "off",
+        "typescript/no-unsafe-return": "off",
+        // Test doubles stand in for class instances on purpose.
+        "typescript/no-unsafe-class-instance-assignment": "off",
+        "typescript/no-floating-promises": "off",
+        "typescript/require-await": "off",
+        "typescript/unbound-method": "off",
+        "typescript/no-deprecated": "off",
+        "typescript/restrict-template-expressions": "off",
+        "typescript/no-unnecessary-condition": "off",
+        // oxlint reads through `as` and flags `(a?.b as T).c`. In a test, the TypeError
+        // fails the test.
+        "no-unsafe-optional-chaining": "off"
+      }
+    },
+    // Locale data files are large by nature.
+    {
+      "files": ["**/i18n/**/*.{ts,tsx}"],
+      "rules": {
+        "max-lines": "off"
+      }
+    },
+    // Large files where splitting would hurt readability.
+    {
+      "files": [
+        "src/shared/analytics/labelVocabulary/vocabulary.ts", // pure data
+        "src/shared/analytics/labelVocabulary/catalogDisplay.ts", // pure per-locale display data
+        "src/features/baseplate/components/BaseplatePreview/BaseplatePreview.tsx",
+        "src/shell/Mobile/MobileLayoutsPanel/MobileLayoutsPanel.tsx",
+        "api/_lib/mlTelemetry/aggregators.ts",
+        // Cohesive single-concern modules:
+        "api/_lib/assemblyValidation.ts", // one hand-written mirror of the client assembly schema; its bounds, validators and sanitizer must move together
+        "src/features/generation/bridge/GenerationBridge.ts", // single GenerationBridge class with the full worker-message protocol
+        "src/features/generation/worker/generators/baseplateGenerator.ts", // single linear generation pipeline
+        "src/features/generation/worker/generators/wallPatternBuilder.ts", // single per-wall pattern builder
+        "src/features/inspiration-gallery/data/themes/workshop.ts", // pure theme data, large by nature
+        "src/features/whats-new/entries.ts", // release-notes data, one entry per release
+        // Component files dense with conditional rendering and inline handlers;
+        // sub-components exist where useful, but the orchestration stays in the main file:
+        "src/features/bin-designer/components/CutoutWorkspace/CutoutWorkspace.tsx",
+        "src/features/bin-designer/components/CutoutWorkspace/WorkspaceHeader.tsx",
+        "src/features/bin-designer/components/DesignListDialog/DesignListDialog.tsx",
+        "src/features/bin-designer/components/PreviewCanvas/PreviewCanvas.tsx",
+        "src/features/bin-inspector/hooks/useBinInspector.ts", // single coordinating hook
+        "src/features/bin-designer/components/panel/LidSection/useLidSection.ts", // single coordinating hook: one state/handlers pair for the whole lid section
+        "src/features/bin-designer/components/panel/LabelTabsSection/useLabelTabsSection.ts", // single coordinating hook: label plan, warnings and every setter in one closure
+        "src/features/bin-designer/components/Workshop/useWorkshopInteraction.ts", // single coordinating hook: drag, rotate and hover share one pointer state machine
+        "src/features/grid-editor/components/Grid/Overlay/Overlay.tsx",
+        "src/features/staging/components/Staging/Staging.tsx",
+        "src/shell/RightPanel/RightPanel.tsx",
+        "src/shell/Sidebar/Sidebar.tsx"
+      ],
+      "rules": {
+        "max-lines": "off"
+      }
+    },
+    // CLIs and diagnostic harnesses print their output to the console by design.
+    {
+      "files": [
+        "scripts/**/*.ts",
+        "benchmarks/**/*.ts",
+        "**/__kernel-tests__/**/*.{ts,tsx}",
+        "**/*.perf.test.{ts,tsx}"
+      ],
+      "rules": {
+        "no-console": "off"
+      }
+    },
+    {
+      "files": ["scripts/**/*.ts"],
+      "rules": {
+        "max-lines": "off"
+      }
+    },
+    // The docs site is Vue: a `use*` function there is a composable, not a React hook.
+    {
+      "files": ["apps/docs/**/*.ts"],
+      "plugins": ["react"],
+      "rules": {
+        "react/rules-of-hooks": "off"
+      }
+    }
+  ]
+}

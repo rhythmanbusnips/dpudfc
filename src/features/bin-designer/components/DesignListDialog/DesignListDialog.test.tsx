@@ -1,0 +1,593 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { DesignListDialog } from '@/features/bin-designer/components/DesignListDialog';
+import { useDesignerStore } from '@/features/bin-designer/store/designer';
+import { DEFAULT_BIN_PARAMS } from '@/features/bin-designer/constants/defaults';
+import { err, ok, storageUnavailable } from '@/core/result';
+import { INITIAL_TOAST_STATE, useToastStore } from '@/core/store/toast';
+import type { SavedDesign } from '@/features/bin-designer/types';
+import { designId } from '@/core/types';
+import { loadRegistry, upsertRegistryEntry } from '@/features/bin-designer/store/customBinRegistry';
+import {
+  registerOpenDesignFlush,
+  trackDesignWrite,
+} from '@/features/bin-designer/hooks/designSaveGate';
+
+vi.mock('@/features/bin-designer/storage/DesignerStorage');
+
+const mockDesigns: SavedDesign[] = [
+  {
+    id: designId('design-1'),
+    name: 'Tool Holder',
+    params: { ...DEFAULT_BIN_PARAMS, width: 3, depth: 2 },
+    thumbnail: null,
+    exportFileNameConfig: null,
+    createdAt: '2026-01-20T10:00:00.000Z',
+    updatedAt: '2026-01-22T12:00:00.000Z',
+  },
+  {
+    id: designId('design-2'),
+    name: 'Screw Bin',
+    params: { ...DEFAULT_BIN_PARAMS, width: 1, depth: 1, height: 6 },
+    thumbnail: 'data:image/png;base64,abc',
+    exportFileNameConfig: null,
+    createdAt: '2026-01-19T08:00:00.000Z',
+    updatedAt: '2026-01-21T15:00:00.000Z',
+  },
+];
+
+describe('DesignListDialog', () => {
+  const onClose = vi.fn();
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    useDesignerStore.setState({
+      params: { ...DEFAULT_BIN_PARAMS },
+      currentDesignId: 'design-1',
+      designName: 'Tool Holder',
+    });
+
+    // Set up the mock for listDesigns
+    const DesignerStorage = await import('@/features/bin-designer/storage/DesignerStorage');
+    vi.mocked(DesignerStorage.listDesigns).mockResolvedValue(ok(mockDesigns));
+    vi.mocked(DesignerStorage.deleteDesign).mockResolvedValue(ok(undefined));
+    vi.mocked(DesignerStorage.duplicateDesign).mockResolvedValue(
+      ok({ ...mockDesigns[0], id: designId('design-3'), name: 'Copy of Tool Holder' })
+    );
+    vi.mocked(DesignerStorage.saveDesign).mockResolvedValue(
+      ok({ ...mockDesigns[0], name: 'Renamed' })
+    );
+  });
+
+  it('renders nothing when closed', () => {
+    const { container } = render(<DesignListDialog open={false} onClose={onClose} />);
+    expect(container.innerHTML).toBe('');
+  });
+
+  it('renders dialog with header when open', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByText('Saved designs')).toBeInTheDocument();
+    expect(screen.getByText('New design')).toBeInTheDocument();
+  });
+
+  it('loads and displays saved designs', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+      expect(screen.getByText('Screw Bin')).toBeInTheDocument();
+    });
+  });
+
+  it('shows empty state when no designs exist', async () => {
+    const DesignerStorage = await import('@/features/bin-designer/storage/DesignerStorage');
+    vi.mocked(DesignerStorage.listDesigns).mockResolvedValue(ok([]));
+
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('No saved designs yet')).toBeInTheDocument();
+    });
+  });
+
+  it('highlights the currently active design with badge', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+    });
+
+    // The active design should have an "Active" badge
+    expect(screen.getByText('Active')).toBeInTheDocument();
+  });
+
+  // The load itself belongs to useDesignerUrlSync, which waits for the open
+  // design's edits to land before reading the one picked here.
+  it('opens a design through its URL by clicking on the item', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Screw Bin')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText('Screw Bin'));
+
+    expect(window.location.pathname).toBe('/designer');
+    expect(window.location.search).toBe('?id=design-2');
+    expect(useDesignerStore.getState().currentDesignId).toBe('design-1');
+    expect(onClose).toHaveBeenCalled();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('goes back to the active design when it is picked while another pick is loading', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+    await waitFor(() => {
+      expect(screen.getByText('Screw Bin')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText('Screw Bin'));
+    fireEvent.click(screen.getByText('Tool Holder'));
+
+    expect(window.location.search).toBe('?id=design-1');
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('closes dialog when clicking the active design', async () => {
+    window.history.replaceState(null, '', '/designer?id=design-1');
+    const pushState = vi.spyOn(window.history, 'pushState');
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText('Tool Holder'));
+
+    expect(pushState).not.toHaveBeenCalled();
+    expect(useDesignerStore.getState().currentDesignId).toBe('design-1');
+    expect(onClose).toHaveBeenCalled();
+    pushState.mockRestore();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('creates new design and closes dialog', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText('New design'));
+
+    await waitFor(() => {
+      expect(useDesignerStore.getState().currentDesignId).toBeNull();
+    });
+    expect(useDesignerStore.getState().designName).toBe('Untitled Bin');
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('drops a new design asked for before the dialog was dismissed', async () => {
+    let land = (): void => {};
+    trackDesignWrite(
+      new Promise<boolean>((resolve) => {
+        land = () => resolve(true);
+      })
+    );
+    const { rerender } = render(<DesignListDialog open={true} onClose={onClose} />);
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText('New design'));
+    rerender(<DesignListDialog open={false} onClose={onClose} />);
+    land();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(useDesignerStore.getState().currentDesignId).toBe('design-1');
+  });
+
+  it('keeps the open design when its edits could not be saved before a new one', async () => {
+    const unregister = registerOpenDesignFlush(() => {
+      trackDesignWrite(Promise.resolve(false));
+    });
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('New design'));
+
+    await waitFor(() => {
+      expect(useToastStore.getState().toasts.some((toast) => toast.message === 'Save failed')).toBe(
+        true
+      );
+    });
+    expect(useDesignerStore.getState().currentDesignId).toBe('design-1');
+    unregister();
+  });
+
+  it('opens overflow menu and shows actions', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Screw Bin')).toBeInTheDocument();
+    });
+
+    // Find and click the overflow menu button for Screw Bin
+    const moreButtons = screen.getAllByRole('button', { name: /more actions/i });
+    expect(moreButtons.length).toBeGreaterThan(0);
+
+    // Click the menu button for the second design (Screw Bin)
+    fireEvent.click(moreButtons[1]); // Second design's menu
+
+    // The menu should show Load, Download JSON, Rename, Duplicate, Delete options
+    await waitFor(() => {
+      expect(screen.getByRole('menuitem', { name: /^load$/i })).toBeInTheDocument();
+      expect(screen.getByRole('menuitem', { name: /download json/i })).toBeInTheDocument();
+      expect(screen.getByRole('menuitem', { name: /rename/i })).toBeInTheDocument();
+      expect(screen.getByRole('menuitem', { name: /duplicate/i })).toBeInTheDocument();
+      expect(screen.getByRole('menuitem', { name: /delete/i })).toBeInTheDocument();
+    });
+  });
+
+  it('duplicates a design via overflow menu', async () => {
+    const DesignerStorage = await import('@/features/bin-designer/storage/DesignerStorage');
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+    });
+
+    // Open overflow menu for first design
+    const moreButtons = screen.getAllByRole('button', { name: /more actions/i });
+    fireEvent.click(moreButtons[0]);
+
+    // Click duplicate
+    await waitFor(() => {
+      expect(screen.getByRole('menuitem', { name: /duplicate/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('menuitem', { name: /duplicate/i }));
+
+    await waitFor(() => {
+      expect(DesignerStorage.duplicateDesign).toHaveBeenCalledWith('design-1');
+    });
+  });
+
+  it('opens a new variant through its URL, after the parent has been saved', async () => {
+    const DesignerStorage = await import('@/features/bin-designer/storage/DesignerStorage');
+    const order: string[] = [];
+    const unregister = registerOpenDesignFlush(() => {
+      order.push('settle');
+    });
+    vi.mocked(DesignerStorage.createVariant).mockImplementation(() => {
+      order.push('create');
+      return Promise.resolve(
+        ok({ ...mockDesigns[0], id: designId('design-variant'), name: 'Tool Holder (Variant)' })
+      );
+    });
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /more actions/i })[0]);
+    await waitFor(() => {
+      expect(screen.getByRole('menuitem', { name: /create variant/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('menuitem', { name: /create variant/i }));
+
+    await waitFor(() => {
+      expect(window.location.search).toBe('?id=design-variant');
+    });
+    expect(order).toEqual(['settle', 'create']);
+    expect(useDesignerStore.getState().currentDesignId).toBe('design-1');
+    window.history.replaceState(null, '', '/');
+    unregister();
+  });
+
+  it("does not create a variant while the parent's edits could not be saved", async () => {
+    const DesignerStorage = await import('@/features/bin-designer/storage/DesignerStorage');
+    const unregister = registerOpenDesignFlush(() => {
+      trackDesignWrite(Promise.resolve(false));
+    });
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /more actions/i })[0]);
+    await waitFor(() => {
+      expect(screen.getByRole('menuitem', { name: /create variant/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('menuitem', { name: /create variant/i }));
+
+    await waitFor(() => {
+      expect(useToastStore.getState().toasts.some((toast) => toast.message === 'Save failed')).toBe(
+        true
+      );
+    });
+    expect(DesignerStorage.createVariant).not.toHaveBeenCalled();
+    unregister();
+  });
+
+  it('deletes a design with two-click confirmation', async () => {
+    const DesignerStorage = await import('@/features/bin-designer/storage/DesignerStorage');
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Screw Bin')).toBeInTheDocument();
+    });
+
+    // Open overflow menu for Screw Bin
+    const moreButtons = screen.getAllByRole('button', { name: /more actions/i });
+    fireEvent.click(moreButtons[1]);
+
+    // First click - shows confirmation
+    await waitFor(() => {
+      expect(screen.getByRole('menuitem', { name: /delete/i })).toBeInTheDocument();
+    });
+    const deleteButton = screen.getByRole('menuitem', { name: /delete/i });
+    fireEvent.click(deleteButton);
+
+    // Second click - confirms deletion
+    await waitFor(() => {
+      expect(screen.getByText(/click again to delete/i)).toBeInTheDocument();
+    });
+    fireEvent.click(deleteButton);
+
+    await waitFor(() => {
+      expect(DesignerStorage.deleteDesign).toHaveBeenCalledWith('design-2');
+    });
+  });
+
+  it('starts inline rename via overflow menu', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+    });
+
+    // Open overflow menu
+    const moreButtons = screen.getAllByRole('button', { name: /more actions/i });
+    fireEvent.click(moreButtons[0]);
+
+    // Click rename
+    await waitFor(() => {
+      expect(screen.getByRole('menuitem', { name: /rename/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('menuitem', { name: /rename/i }));
+
+    // Check that an input appeared with the current name
+    const input = screen.getByRole('textbox', { name: 'Design name' });
+    expect(input).toBeInTheDocument();
+    expect(input).toHaveValue('Tool Holder');
+  });
+
+  describe('renaming from the library', () => {
+    const registryName = (): string | undefined =>
+      loadRegistry().find((r) => r.id === 'design-1')?.name;
+
+    async function renameFirstDesign(name: string): Promise<void> {
+      render(<DesignListDialog open={true} onClose={onClose} />);
+      await waitFor(() => {
+        expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getAllByRole('button', { name: /more actions/i })[0]);
+      await waitFor(() => {
+        expect(screen.getByRole('menuitem', { name: /rename/i })).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByRole('menuitem', { name: /rename/i }));
+      const input = screen.getByRole('textbox', { name: 'Design name' });
+      fireEvent.change(input, { target: { value: name } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+    }
+
+    beforeEach(() => {
+      localStorage.clear();
+      useToastStore.setState(INITIAL_TOAST_STATE);
+      upsertRegistryEntry({
+        id: designId('design-1'),
+        name: 'Tool Holder',
+        width: 3,
+        depth: 2,
+        height: 6,
+        updatedAt: '2026-01-22T12:00:00.000Z',
+      });
+    });
+
+    it('renames the layout palette entry along with the design', async () => {
+      await renameFirstDesign('Pliers');
+
+      await waitFor(() => {
+        expect(registryName()).toBe('Pliers');
+      });
+    });
+
+    it('keeps the old name everywhere when the design cannot be saved', async () => {
+      const DesignerStorage = await import('@/features/bin-designer/storage/DesignerStorage');
+      vi.mocked(DesignerStorage.saveDesign).mockResolvedValueOnce(
+        err(storageUnavailable('indexedDB'))
+      );
+
+      await renameFirstDesign('Pliers');
+
+      await waitFor(() => {
+        expect(useToastStore.getState().toasts.map((toast) => toast.type)).toEqual(['error']);
+      });
+      expect(registryName()).toBe('Tool Holder');
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+      expect(screen.queryByText('Pliers')).not.toBeInTheDocument();
+      expect(useDesignerStore.getState().designName).toBe('Tool Holder');
+    });
+
+    it('still renames the design when its palette entry cannot be written', async () => {
+      const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('full', 'QuotaExceededError');
+      });
+      try {
+        await renameFirstDesign('Pliers');
+
+        await waitFor(() => {
+          expect(useToastStore.getState().toasts.map((toast) => toast.type)).toEqual(['error']);
+        });
+        expect(screen.getByText('Pliers')).toBeInTheDocument();
+        expect(useDesignerStore.getState().designName).toBe('Pliers');
+      } finally {
+        setItem.mockRestore();
+      }
+      expect(registryName()).toBe('Tool Holder');
+    });
+  });
+
+  it('closes on backdrop click', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    fireEvent.click(screen.getByTestId('dialog-overlay'));
+
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('closes only the tag dialog on the first Escape', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+    await screen.findByText('Screw Bin');
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Tag' }));
+    expect(screen.getByRole('dialog', { name: /^Add tags to/ })).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: /^Add tags to/ })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes on close button click', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('renders isometric SVG thumbnails for designs', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+    await screen.findByText('Screw Bin');
+
+    const thumbnails = screen.getByRole('listbox').querySelectorAll('svg[aria-hidden="true"]');
+    expect(thumbnails.length).toBeGreaterThan(0);
+  });
+
+  it('shows design dimensions in list', async () => {
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+    });
+
+    // Should show dimensions like "3×2×3u" (width×depth×height)
+    // Tool Holder: width=3, depth=2, height=3 (from DEFAULT_BIN_PARAMS)
+    expect(screen.getByText(/3×2×3u/)).toBeInTheDocument();
+    // Screw Bin: width=1, depth=1, height=6
+    expect(screen.getByText(/1×1×6u/)).toBeInTheDocument();
+  });
+
+  it('renders all designs when there are more than 9 saved', async () => {
+    const manyDesigns: SavedDesign[] = Array.from({ length: 12 }, (_, i) => ({
+      id: designId(`design-${i + 1}`),
+      name: `Design ${i + 1}`,
+      params: { ...DEFAULT_BIN_PARAMS, width: i + 1 },
+      thumbnail: null,
+      createdAt: '2026-01-20T10:00:00.000Z',
+      updatedAt: new Date(2026, 0, 20 + i).toISOString(),
+      exportFileNameConfig: null,
+    }));
+
+    const DesignerStorage = await import('@/features/bin-designer/storage/DesignerStorage');
+    vi.mocked(DesignerStorage.listDesigns).mockResolvedValue(ok(manyDesigns));
+
+    render(<DesignListDialog open={true} onClose={onClose} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Design 1')).toBeInTheDocument();
+    });
+
+    // All 12 designs should be in the DOM (scrollable, not clipped)
+    for (let i = 1; i <= 12; i++) {
+      expect(screen.getByText(`Design ${i}`)).toBeInTheDocument();
+    }
+
+    // The content wrapper must be a flex column (not overflow-hidden) to ensure the scroll chain works
+    const dialog = screen.getByRole('dialog');
+    const contentWrapper = dialog.querySelector('[aria-busy]');
+    expect(contentWrapper).toHaveClass('flex', 'flex-col');
+    expect(contentWrapper).not.toHaveClass('overflow-hidden');
+  });
+
+  describe('Import flow', () => {
+    it('shows Import button in header', async () => {
+      render(<DesignListDialog open={true} onClose={onClose} />);
+
+      await waitFor(() => {
+        expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+      });
+
+      // Import button should be visible in the header
+      expect(screen.getByRole('button', { name: 'Import' })).toBeInTheDocument();
+    });
+
+    it('shows import view when Import button is clicked', async () => {
+      render(<DesignListDialog open={true} onClose={onClose} />);
+
+      await waitFor(() => {
+        expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+
+      // Import view should appear with paste prompt text
+      await waitFor(() => {
+        expect(screen.getByText('or paste design JSON')).toBeInTheDocument();
+      });
+
+      // Textarea should be present
+      expect(screen.getByPlaceholderText('or paste design JSON')).toBeInTheDocument();
+
+      // Design list should no longer be visible
+      expect(screen.queryByText('Tool Holder')).not.toBeInTheDocument();
+      expect(screen.queryByText('Screw Bin')).not.toBeInTheDocument();
+    });
+
+    it('returns to design list when cancel is clicked in import view', async () => {
+      render(<DesignListDialog open={true} onClose={onClose} />);
+
+      await waitFor(() => {
+        expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+      });
+
+      // Click Import button to show import view
+      fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+
+      await waitFor(() => {
+        expect(screen.getByText('or paste design JSON')).toBeInTheDocument();
+      });
+
+      // Click Cancel button in the import view
+      const cancelButton = screen.getByRole('button', { name: 'Cancel' });
+      fireEvent.click(cancelButton);
+
+      // Design list should be visible again
+      await waitFor(() => {
+        expect(screen.getByText('Tool Holder')).toBeInTheDocument();
+        expect(screen.getByText('Screw Bin')).toBeInTheDocument();
+      });
+
+      // Import view should be gone
+      expect(screen.queryByPlaceholderText('or paste design JSON')).not.toBeInTheDocument();
+    });
+  });
+});

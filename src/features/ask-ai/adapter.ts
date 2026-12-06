@@ -1,0 +1,191 @@
+import type { BrowserCall, PreparedCall } from '@/agent/client/session';
+import type { Mutations } from '@/shared/contexts';
+import type {
+  ChangeChecks,
+  ChangeFinding,
+  CheckFinding,
+  OnScreen,
+  PlateSplit,
+} from '@/agent/contract';
+import type { BaseplateScreen } from '@/agent/contract/baseplateScreen';
+import type { AppliedBuild } from '@/agent/contract/designScreen';
+import type { LayoutShot } from '@/agent/contract/layoutPicture';
+import type { LayoutScreen } from '@/agent/contract/layoutScreen';
+import type { OpenDesign } from '@/agent/reader/designs';
+import type { Result, StorageError, Unit } from '@/core/result';
+import type { Layout, StoredBaseplateParams } from '@/core/types';
+
+/** The grid shift lives on the drawer, not in the params, so a plate carries both. */
+export interface BaseplatePlate {
+  readonly params: StoredBaseplateParams;
+  readonly gridShift: { readonly x: number; readonly y: number };
+  /** A layout setting, not a plate one, so a change that turns it on must carry it to the checks. */
+  readonly lowProfileBase: boolean;
+}
+
+/** The tool on screen has nothing that its checks can run on, such as a tool rack or a shared layout. */
+export class CheckUnavailable extends Error {
+  constructor() {
+    super('There is nothing to check here.');
+    this.name = 'CheckUnavailable';
+  }
+}
+
+/**
+ * How the tool stands, as far as the starters of a new chat go. `other` is a
+ * tool with nothing that Ask AI can check, so no starter runs /check there.
+ */
+export type AskAiSituation =
+  | 'default'
+  | 'other'
+  | 'empty'
+  | 'stash'
+  | 'pockets'
+  | 'split'
+  | 'failed';
+
+export type LayoutChangeCheck = (proposed: Layout, live: Layout) => ChangeChecks;
+
+export interface SituationSource {
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly get: () => AskAiSituation;
+}
+
+/**
+ * What one tool of the app gives Ask AI. The shell holds one adapter for each
+ * tool, because only the shell may import the tools' features, and it loads
+ * each one with its tool.
+ */
+export interface AskAiAdapter {
+  /** Resolves once the tool's own code has loaded, for a tool whose adapter loads apart. */
+  ready?(): Promise<void>;
+  /** The tool's own adapter once its code has loaded, for a tool whose adapter loads apart. */
+  loaded?(): AskAiAdapter | null;
+  /** Resolves once the tool holds the work that it shows, for a tool that loads its work after it opens. */
+  settled?(): Promise<void>;
+  /** The page value for the part of the tool on screen now, which the server words. */
+  place(): string;
+  /** The design that the bin designer shows, for read_my_design; null in the other tools. */
+  openDesign(): OpenDesign | null;
+  /** What the tool shows that its read names, with no content, for the hint with each question. */
+  onScreen?(): OnScreen | undefined;
+  /** What the baseplate tool shows, for read_my_baseplate; absent in the other tools. */
+  baseplateScreen?(): BaseplateScreen | null;
+  /** What the layout editor shows, for read_my_layout; absent in the other tools. */
+  layoutScreen?(): LayoutScreen | null;
+  /** A picture of the whole layout grid at the reader's zoom, for see_layout; absent in the other tools. */
+  seeLayout?(signal?: AbortSignal): Promise<LayoutShot>;
+  /** Shows a proposed change in the tool until `clearPreview`; nothing is stored. */
+  preview?(call: PreparedCall): void;
+  clearPreview?(): void;
+  /** The tool's own checks, for /check. */
+  check?(): Promise<readonly CheckFinding[]>;
+  loadLayoutCheck?(): Promise<LayoutChangeCheck>;
+  /**
+   * The baseplate's checks of `after`, each finding marked when `before` lacks
+   * it, for the card of a baseplate change and its applied result.
+   */
+  checkChange?: (
+    after: BaseplatePlate,
+    before: BaseplatePlate
+  ) => { findings: ChangeFinding[] } | { checksFailed: true };
+  situation?: SituationSource;
+  /** Prepares a change of the tool's own kind for its card, or null for a call it does not take. */
+  prepareChange?(call: BrowserCall): Promise<PreparedCall | null>;
+  /** Applies a change of the tool's own kind that the reader approved, as the data for the model. */
+  applyChange?(call: PreparedCall, mutations: Mutations, signal?: AbortSignal): Promise<unknown>;
+  /**
+   * Waits for the tool's build of a change that it applied, for the result that
+   * goes to the model. The signal ends the wait early.
+   */
+  appliedBuild?(call: PreparedCall, signal: AbortSignal): Promise<AppliedBuild | undefined>;
+}
+
+/** How the preview of a waiting change builds in its tool. */
+export type ChangeBuild = 'building' | 'built' | 'failed';
+
+/**
+ * A change kind whose tool keeps its own state: the build of the preview that
+ * a card shows, and the Undo of an Applied row. The shell names the owner
+ * when the tool's code loads; each read gives a value that a render can keep.
+ */
+/** The design that a change is for: its id, and its editor session, which tells two unsaved designs apart. */
+export interface DesignRef {
+  readonly designId: string | null;
+  readonly session?: number | null;
+}
+
+export interface ChangeOwner {
+  subscribe(listener: () => void): () => void;
+  /** The build of the preview that waits for the reader, or null when none shows. */
+  build(): ChangeBuild | null;
+  buildError(): string | null;
+  canUndo(callId: string): boolean;
+  undo(callId: string): void;
+}
+
+const owners = new Map<string, ChangeOwner>();
+
+/** Whether the bin designer shows a design now. The designer's adapter gives it when it loads. */
+export interface DesignOnScreen {
+  subscribe(listener: () => void): () => void;
+  shows(design: DesignRef): boolean;
+}
+
+let designOnScreen: DesignOnScreen | null = null;
+const sourceListeners = new Set<() => void>();
+
+export function registerDesignOnScreen(source: DesignOnScreen): void {
+  designOnScreen = source;
+  for (const listener of sourceListeners) listener();
+}
+
+/** Calls the listener when the open design changes, and when the source arrives after a render. */
+export function subscribeDesignOnScreen(listener: () => void): () => void {
+  let stop = designOnScreen?.subscribe(listener) ?? null;
+  const arrived = (): void => {
+    stop?.();
+    stop = designOnScreen?.subscribe(listener) ?? null;
+    listener();
+  };
+  sourceListeners.add(arrived);
+  return () => {
+    sourceListeners.delete(arrived);
+    stop?.();
+  };
+}
+
+export const designShown = (design: DesignRef): boolean => designOnScreen?.shows(design) ?? false;
+
+export function registerChangeOwner(tool: string, owner: ChangeOwner): void {
+  owners.set(tool, owner);
+}
+
+export const changeOwnerOf = (tool: string): ChangeOwner | undefined => owners.get(tool);
+
+export interface DesignRenamer {
+  rename(id: string, name: string): Promise<Result<Unit, StorageError>>;
+  nameOf(id: string): string | null;
+  subscribe(listener: () => void): () => void;
+}
+
+let designRenamer: (() => Promise<DesignRenamer>) | null = null;
+
+export function registerDesignRenamer(load: (() => Promise<DesignRenamer>) | null): void {
+  designRenamer = load;
+}
+
+export const loadDesignRenamer = (): Promise<DesignRenamer | null> =>
+  designRenamer?.() ?? Promise.resolve(null);
+
+/** The baseplate page's split of a layout's plate. Only the shell may import the baseplate feature. */
+export type PlateSplitOf = (layout: Layout) => PlateSplit;
+
+let plateSplitOf: (() => Promise<PlateSplitOf>) | null = null;
+
+export function registerPlateSplit(load: (() => Promise<PlateSplitOf>) | null): void {
+  plateSplitOf = load;
+}
+
+export const loadPlateSplit = (): Promise<PlateSplitOf | null> =>
+  plateSplitOf?.() ?? Promise.resolve(null);

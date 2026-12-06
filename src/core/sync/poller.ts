@@ -1,0 +1,341 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { pullState, resetPullState } from './pullState';
+import { PAYLOAD_KEY } from './payloadKey';
+import { deletesLast } from './deletesLast';
+import { apiFetch } from './apiFetch';
+import { firewallChallenged, isFirewallChallenge } from './firewallChallenge';
+import { useSessionStore } from './session/useSession';
+import { useSyncStatusStore } from './status';
+import { GATED_KINDS, isKindServed, noteServedKinds, servedGatedKinds } from './servedKinds';
+import { enqueue as outboxEnqueue, getAll as outboxGetAll } from './outbox';
+import type { SyncAdapter, SyncAdapters, SyncKind } from './adapters/types';
+
+interface IndexEntry {
+  modifiedAt: number;
+  sizeBytes: number;
+  deletedAt?: number;
+}
+
+// Indexed by SyncKind; every kind optional, since a manifest from a server
+// predating that key omits it.
+type ManifestResponse = Partial<Record<SyncKind, Record<string, IndexEntry>>> & {
+  indexUpdatedAt: number;
+};
+
+/** Set by a download that failed for a reason the next pull can expect to pass. */
+interface RetryFlag {
+  pending: boolean;
+}
+
+interface ItemFetchResponse {
+  envelope: {
+    layout?: unknown;
+    design?: unknown;
+    baseplate?: unknown;
+    designVersion?: unknown;
+    folder?: unknown;
+    cutoutItem?: unknown;
+    cutoutFolder?: unknown;
+    settings?: unknown;
+    modifiedAt: number;
+    schemaVersion: number;
+  };
+  indexEntry: IndexEntry;
+}
+
+export interface PullResult {
+  status: 'not-modified' | 'applied' | 'unauthorized' | 'offline' | 'error';
+  applied?: number;
+  /** Set on 'applied'; the value the next pull should send as If-Modified-Since. */
+  indexUpdatedAt?: number;
+}
+
+/**
+ * Single-flight pull. Concurrent callers (timer + on-focus) await the
+ * same promise so we never send two manifest fetches at once.
+ */
+export async function pullNow(adapters: SyncAdapters): Promise<PullResult> {
+  if (pullState.held) return { status: 'unauthorized' };
+  if (pullState.inFlight) return pullState.inFlight;
+  // A pull ended by a reset can finish after a newer one took the slot.
+  const pull = run(adapters, pullState.generation).finally(() => {
+    if (pullState.inFlight === pull) pullState.inFlight = null;
+  });
+  pullState.inFlight = pull;
+  return pull;
+}
+
+/**
+ * A pull that starts after this call, for a caller that knows of a newer write
+ * on the server. A pull in flight can hold a manifest from before that write.
+ */
+export async function pullFresh(adapters: SyncAdapters): Promise<PullResult> {
+  await pullState.inFlight?.catch(() => undefined);
+  return pullNow(adapters);
+}
+
+/**
+ * End this account's pulls: the next pull starts over, and one in flight makes
+ * no further local write. Settles once every write in progress has landed.
+ */
+export function endPulls(): Promise<void> {
+  const writing = pullState.writing;
+  resetPullState();
+  return writing.then(() => undefined);
+}
+
+/** {@link endPulls}, and start no pull until `release`, so none races a wipe. */
+export function holdPulls(): { ended: Promise<void>; release: () => void } {
+  pullState.held = true;
+  return {
+    ended: endPulls(),
+    release: () => {
+      pullState.held = false;
+    },
+  };
+}
+
+export function __resetForTests(): void {
+  resetPullState();
+  pullState.held = false;
+  pullState.writing = Promise.resolve();
+}
+
+/**
+ * What an item names lands before it. A layout names a baseplate design, and
+ * the init hook drops that pointer if the design is not local yet. It names its
+ * folder too. A version is only reachable through its design.
+ */
+export const UNGATED_PULL_ORDER = [
+  'baseplates',
+  'folders',
+  'layouts',
+  'designs',
+  'designVersions',
+] as const satisfies readonly SyncKind[];
+
+async function run(adapters: SyncAdapters, capturedGeneration: number): Promise<PullResult> {
+  if (useSessionStore.getState().status !== 'authenticated') {
+    return { status: 'unauthorized' };
+  }
+  // Every poll would meet the same challenge until the page reloads.
+  if (firewallChallenged()) return { status: 'offline' };
+
+  useSyncStatusStore.getState().beginSync();
+
+  let manifestRes: Response;
+  try {
+    manifestRes = await apiFetch('/api/sync/manifest', {
+      headers:
+        pullState.lastIndexUpdatedAt > 0
+          ? {
+              'If-Modified-Since': String(pullState.lastIndexUpdatedAt),
+              'X-Sync-Served': servedGatedKinds().join(','),
+            }
+          : {},
+    });
+  } catch {
+    if (capturedGeneration === pullState.generation) {
+      useSyncStatusStore.getState().reportOffline('manifest fetch failed');
+    }
+    return { status: 'offline' };
+  }
+
+  if (capturedGeneration !== pullState.generation) return { status: 'offline' };
+
+  if (manifestRes.status === 304) {
+    useSyncStatusStore.getState().succeed('pull');
+    return { status: 'not-modified' };
+  }
+  if (manifestRes.status === 401) {
+    return { status: 'unauthorized' };
+  }
+  if (isFirewallChallenge(manifestRes)) {
+    useSyncStatusStore.getState().reportOffline('Firewall challenge');
+    return { status: 'offline' };
+  }
+  if (manifestRes.status === 429) {
+    // Server throttling, not a real error. Treat as transient offline so
+    // the periodic poll caller backs off — mirrors the push-side 429
+    // handling in `engine.ts`.
+    useSyncStatusStore.getState().reportOffline('Rate limited');
+    return { status: 'offline' };
+  }
+  if (!manifestRes.ok) {
+    useSyncStatusStore.getState().reportError(`manifest ${manifestRes.status}`);
+    return { status: 'error' };
+  }
+
+  const manifest = (await manifestRes.json()) as ManifestResponse;
+
+  const retry: RetryFlag = { pending: false };
+  let applied = 0;
+  for (const kind of UNGATED_PULL_ORDER) {
+    applied += await diffKind(
+      adapters[kind],
+      kind,
+      manifest[kind] ?? {},
+      capturedGeneration,
+      retry
+    );
+  }
+  // A gated kind syncs only while the manifest lists it.
+  // A pull ended by a reset must not restore the ended session's served kinds.
+  if (capturedGeneration !== pullState.generation) return { status: 'offline' };
+  const newlyServed = noteServedKinds(manifest);
+  let skippedHeld = false;
+  for (const kind of GATED_KINDS) {
+    if (!isKindServed(kind)) continue;
+    const remote = manifest[kind] ?? {};
+    // A change held while the switch was off is newer than what the server
+    // has: a held delete must not be undone by pulling the item back.
+    const held = new Set(
+      (await outboxGetAll()).filter((entry) => entry.kind === kind).map((entry) => entry.id)
+    );
+    if (Object.keys(remote).some((id) => held.has(id))) skippedHeld = true;
+    applied += await diffKind(adapters[kind], kind, remote, capturedGeneration, retry, held);
+    if (newlyServed.includes(kind)) {
+      await queueUnsynced(adapters[kind], kind, remote, capturedGeneration);
+    }
+  }
+
+  // Reset happened mid-flight — drop our results to avoid re-installing the
+  // prior user's high-water mark or applying writes that belong to a session
+  // that's been torn down.
+  if (capturedGeneration !== pullState.generation) return { status: 'offline' };
+  // Downloads stopped at the challenge, so the pull is incomplete: no
+  // success, and no new watermark.
+  if (firewallChallenged()) {
+    useSyncStatusStore.getState().reportOffline('Firewall challenge');
+    return { status: 'offline' };
+  }
+
+  // A skipped entry is read again on the next pull: if its held push gets a
+  // 410, only a fresh manifest carries the delete, and a saved timestamp would
+  // answer every later pull with a 304. A download that failed for a reason
+  // that passes clears the timestamp: a manifest can answer 200 at an unchanged
+  // timestamp (a newly served kind), so keeping the old one is not enough to
+  // make the next pull read the manifest again and fetch the item.
+  if (retry.pending) pullState.lastIndexUpdatedAt = 0;
+  else if (!skippedHeld) pullState.lastIndexUpdatedAt = manifest.indexUpdatedAt;
+  // A download still to retry leaves the device short of the account's items.
+  useSyncStatusStore.getState().succeed(retry.pending ? undefined : 'pull');
+  return { status: 'applied', applied, indexUpdatedAt: manifest.indexUpdatedAt };
+}
+
+/**
+ * For each remote entry, decide what to apply locally:
+ *   - tombstone with `deletedAt > local.modifiedAt` → applyRemoteDelete
+ *   - live entry with `modifiedAt > local.modifiedAt` → fetch + applyRemote
+ * Returns the count of items applied.
+ *
+ * Locals not in the manifest aren't our problem — push handles those.
+ * A pull whose account's pulls have ended stops before its next write.
+ */
+async function diffKind(
+  adapter: SyncAdapter,
+  kind: SyncKind,
+  remote: Record<string, IndexEntry>,
+  generation: number,
+  retry: RetryFlag,
+  skip: ReadonlySet<string> = new Set()
+): Promise<number> {
+  const localItems = await adapter.list();
+  const localByMtime = new Map<string, number>();
+  for (const item of localItems) localByMtime.set(item.id, item.modifiedAt);
+
+  let applied = 0;
+  for (const [id, entry] of deletesLast(remote)) {
+    if (generation !== pullState.generation || firewallChallenged()) break;
+    if (skip.has(id)) continue;
+    const localMtime = localByMtime.get(id);
+
+    if (entry.deletedAt !== undefined) {
+      if (localMtime !== undefined && localMtime < entry.deletedAt) {
+        await trackWrite(adapter.applyRemoteDelete(id));
+        applied++;
+      }
+      continue;
+    }
+
+    if (localMtime === undefined || localMtime < entry.modifiedAt) {
+      const fetched = await fetchEnvelope(kind, id);
+      if (fetched === 'retry') retry.pending = true;
+      if (!fetched || fetched === 'retry' || generation !== pullState.generation) continue;
+      const payload = fetched.envelope[PAYLOAD_KEY[kind]];
+      if (payload === undefined) continue;
+      await trackWrite(
+        adapter.applyRemote({
+          id,
+          payload,
+          modifiedAt: fetched.envelope.modifiedAt,
+          schemaVersion: fetched.envelope.schemaVersion,
+        })
+      );
+      applied++;
+    }
+  }
+  return applied;
+}
+
+/**
+ * Queue each local item the server lacks or holds older. Runs when a gated
+ * kind first appears in a session's manifest: what was saved while its sync
+ * was off reached no outbox, or was held there unsent.
+ */
+async function queueUnsynced(
+  adapter: SyncAdapter,
+  kind: SyncKind,
+  remote: Record<string, IndexEntry>,
+  generation: number
+): Promise<void> {
+  for (const item of await adapter.list()) {
+    // A sign-out clears the outbox; an entry queued after it would push
+    // under the next account.
+    if (generation !== pullState.generation) return;
+    const entry = remote[item.id] as IndexEntry | undefined;
+    const behind =
+      entry === undefined ||
+      (entry.deletedAt === undefined
+        ? entry.modifiedAt < item.modifiedAt
+        : entry.deletedAt < item.modifiedAt);
+    if (behind) {
+      await trackWrite(
+        outboxEnqueue({ kind, id: item.id, modifiedAt: item.modifiedAt, op: 'put' })
+      );
+    }
+  }
+}
+
+function trackWrite(write: Promise<void>): Promise<void> {
+  // Settled to nothing, so a finished write's history can be collected.
+  pullState.writing = Promise.all([pullState.writing, write.catch(() => undefined)]).then(
+    () => undefined
+  );
+  return write;
+}
+
+/**
+ * `'retry'` for a failure the next pull can expect to pass (network, 5xx, 429,
+ * a cut-off body), `null` for one it cannot: a 404 is a blob the index lists
+ * but storage lacks, and fetching it on every poll would only spend requests.
+ */
+async function fetchEnvelope(
+  kind: SyncKind,
+  id: string
+): Promise<ItemFetchResponse | 'retry' | null> {
+  let res: Response;
+  try {
+    res = await apiFetch(`/api/sync/${kind}/${id}`);
+  } catch {
+    return 'retry';
+  }
+  if (!res.ok) return res.status === 429 || res.status >= 500 ? 'retry' : null;
+  try {
+    return (await res.json()) as ItemFetchResponse;
+  } catch {
+    return 'retry';
+  }
+}
+
+export { resetPullState };

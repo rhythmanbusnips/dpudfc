@@ -1,0 +1,247 @@
+---
+title: Privacy Policy
+description: Privacy Policy for Gridfinity Layout Tool. Layouts stay in your browser by default; sign-in is optional. Learn what we collect and how it's used.
+keywords: privacy policy, data collection, analytics, gridfinity layout tool
+schema: Article
+---
+
+# Privacy Policy
+
+**Last updated:** December 2026
+
+Gridfinity Layout Tool is a free, open-source web application maintained by Andy Aragon. This policy explains what data we collect and how we use it.
+
+## Summary
+
+- We collect **anonymous analytics** to improve the app (you can opt out)
+- When analytics is on, the **docs** count page views in PostHog with the same ID as the app
+- Our server sends its **error logs** to PostHog, without your account ID
+- When you connect an **AI assistant**, our server counts its requests in PostHog, and the assistant can send us a written report about a problem or a missing feature
+- When you support the project on **Ko-fi**, our server sends PostHog the amount, currency and whether it was a subscription payment, without your name, email or message
+- Layouts you create are stored **locally in your browser** unless you choose to share them or sign in
+- When you share a layout, it's stored on our servers with a shareable link
+- **Sign-in is optional.** If you sign in to sync across devices, we collect your name and email from Google or GitHub
+- **Product emails are optional.** If you sign in and turn them on, we send your email address and name to PostHog so it can send you tips and product news. They are off until you turn them on
+- **Publishing is optional.** If you publish a bin design to the community showcase, the design and the public display name you choose become public under a CC BY 4.0 license
+- We don't sell your data or use it for advertising
+
+## Data We Collect
+
+### Analytics (Optional)
+
+We use [PostHog](https://posthog.com) to understand how people use the app. This helps us prioritize features and fix bugs. Analytics data includes:
+
+- Pages visited and features used
+- Device type (mobile/tablet/desktop)
+- Anonymous usage patterns (drawer sizes, bin counts)
+- Errors and performance metrics
+
+**Analytics is optional.** You can disable it in Settings > Privacy > "Help improve suggestions."
+
+When analytics is disabled, the app and the docs send no data to PostHog. Analytics is anonymous unless you turn on product emails (see below).
+
+We also respect your browser's privacy settings. If your browser sends a [Global Privacy Control](https://globalprivacycontrol.org/) (GPC) or Do Not Track signal, analytics is disabled by default. You can still enable it manually in Settings if you choose.
+
+### Ask AI
+
+The docs have Ask AI, a chat that answers questions about the app. Where it is available, the app has Ask AI too, as a Labs feature that stays off until you turn it on in Settings > Labs. A question goes to [Anthropic](https://www.anthropic.com), which runs the Claude model that writes the answer. With it go the docs page or the tool you are on, your language and the earlier messages of the chat. We send no name or email address with a question. The chat itself stays in your browser tab.
+
+Ask AI can read your saved layouts, your bin designs and your printer settings, but only when you allow it. In the app, you can also add a photo to a question. Your browser first makes the photo smaller and removes the data that can tell where and when it was taken. The photo goes to Anthropic with that question only. Other data that you share goes with each later question of the same chat. We keep no copy of either.
+
+If analytics is enabled, the question and the answer also go to PostHog, so we can check the quality of the answers. What Ask AI gave each tool goes there too, such as a page to read or the changes that it proposes. The server takes the ID of a layout or a design out of each tool input. Your thumbs up or down and a random chat ID go there too. PostHog gets no photo and no copy of what Ask AI read, but an answer or a tool input can quote it.
+
+With analytics disabled, Ask AI sends no questions, answers, tool inputs or feedback to PostHog. When an answer fails, the server still writes an error log (see Server Error Logs below). The log holds the error message but not your question or the answer.
+
+### AI Assistants
+
+You can connect an AI assistant, such as Claude, to our MCP server. Your chat stays with the company that runs the assistant. For each request from the assistant, our server sends PostHog a usage event: the tool name, whether it worked, the time it took, the name of the assistant's software, the AI model when the assistant names it, and the names of the inputs but not their values.
+
+The assistant can also send us a report with the `send_feedback` tool, for example about a missing feature. The assistant writes the report, and its text goes to PostHog. We ask the assistant to leave out personal details, and our server removes the email addresses, phone numbers and network addresses that it finds in the text. A report can still quote your request. The analytics setting doesn't affect these events, because our server can't see that setting.
+
+### Page View Counts
+
+When analytics is enabled, the [docs](/docs) send a page view to PostHog for each page you open. They send nothing else: no clicks, no session recordings and no errors. Each page view records:
+
+- The page address and the page that linked to it
+- Approximate location (country, region and city)
+- Browser, operating system and device type
+
+The docs use the same anonymous PostHog ID as the app, which is stored in your browser, so your docs page views and app use count as one visitor. When analytics is disabled, the docs send no page views. Self-hosted copies of the docs don't send them.
+
+### Server Error Logs
+
+Our server sends its warning and error logs to [PostHog Logs](https://posthog.com/docs/logs). A log holds the error message and details such as a status code or a design ID. It doesn't hold your account ID, your name or your email address. PostHog keeps these logs for 14 days. The analytics setting doesn't turn them off, because the server can't see that setting. The self-hosted Docker image has no server, so it sends no logs.
+
+### Ko-fi Payments
+
+When someone supports the project on [Ko-fi](https://ko-fi.com), our server sends PostHog the amount, the currency and whether it was a subscription payment. It sends no name, email address or message with it. The analytics setting doesn't affect this, because the payment notice comes from Ko-fi, not from your browser.
+
+### Layout Data
+
+**Local storage:** Your layouts are stored locally in your browser. This data never leaves your device unless you explicitly share a layout or sign in for sync.
+
+**Shared layouts:** When you create a shareable link, your layout data is uploaded to [Vercel Blob Storage](https://vercel.com/docs/storage/vercel-blob). Shared layouts include:
+
+- Your drawer configuration (dimensions, grid settings)
+- Bin positions, sizes, labels, and notes
+- Categories and colors you've created
+
+Shared layouts are accessible to anyone with the link. You can delete a shared layout at any time.
+
+### Real-time Collaboration
+
+When you use the collaboration feature, your presence data (cursor position and display name) is shared with other participants via [Liveblocks](https://liveblocks.io). The display name is the author name you set in library settings, or an auto-generated guest name if you haven't set one. This data is only transmitted while you're actively collaborating and is not stored permanently.
+
+### Sign-in and Multi-Device Sync (Optional)
+
+The app is fully usable without an account. If you choose to sign in (for cloud sync or to publish to the community showcase), we use Google or GitHub as the identity provider and collect:
+
+- A **stable account identifier** issued by the provider (so we can recognize you on return visits without storing a password)
+- Your **email address** (must be verified by the provider)
+- Your **display name** (shown as your account label in-app)
+
+We do **not** receive or store your password, contacts, calendar, files, or any other data from your Google or GitHub account. The only OAuth scopes requested are:
+
+- **Google:** `openid`, `profile`, `email`
+- **GitHub:** `read:user`, `user:email`
+
+We use this information solely to:
+
+- Identify your account so we can return your synced layouts and bin designs to you on any device
+- Display your name in the in-app account UI
+- Associate designs you publish, likes you give, and reports you submit with your account
+
+We use your email for product emails only if you turn them on (see Product Emails below). We do not share your account information with third parties, except the service providers listed in Third-Party Services.
+
+### Product Emails (Optional)
+
+If you sign in, you can turn on **Settings > Account > Emails > "Send me tips and product news."** It is off by default. Product emails need analytics to be enabled, because PostHog sends them.
+
+When you turn product emails on, the app adds these details to your analytics profile in PostHog:
+
+- Your email address
+- Your display name
+- That you opted in
+
+PostHog then links the analytics from this browser to your email address. We use this link to send emails at a useful time, for example print tips after your first export, and to stop emails that do not apply to you. PostHog records when an email is delivered, opened or clicked.
+
+Emails come in separate topics: product updates, collaboration activity, community and inspiration, tips and guides, and research and feedback. Each email has a link to a preferences page, where you can stop one topic or all of them.
+
+To stop product emails everywhere at once, use the link in any email. The setting, the analytics switch and signing out act on one browser only: the app removes your email address and name from the analytics profile of that browser in PostHog. If you turned product emails on in more than one browser, turn them off in each one, or use the link in an email. When you delete your account, every browser is signed out, and each one removes your email address and name the next time you open the app there.
+
+#### Synced layouts and designs
+
+When you're signed in, layouts and bin designs you create are uploaded to our [Vercel Blob](https://vercel.com/docs/storage/vercel-blob) storage under per-account paths that aren't listed publicly. Reads and writes go through our authenticated server endpoints, which check your session cookie before returning data. Clients don't access blob URLs directly. Per-account limits currently apply: up to 100 layouts and 100 bin designs, with each layout up to 500 KB, each design up to 100 KB, and 10 MB total per kind.
+
+#### Authentication cookies
+
+| Cookie                                        | Purpose                    | Lifetime   |
+| --------------------------------------------- | -------------------------- | ---------- |
+| `__Host-gflt_session` (`gflt_session` in dev) | Opaque session token       | 30 days    |
+| `gflt_oauth_state`, `gflt_oauth_verifier`     | CSRF / PKCE during sign-in | 10 minutes |
+
+All of these cookies are `HttpOnly` and `SameSite=Lax`, and `Secure` over HTTPS. We do not set advertising or cross-site tracking cookies.
+
+#### Deleting your account
+
+You can delete your account at any time from **Settings > Account > Delete account**. This irreversibly:
+
+1. Signs you out on every device
+2. Deletes every synced layout and bin design from our servers
+3. Removes your published designs from the community showcase
+4. Removes your likes from published designs
+5. Deletes reports you've submitted
+6. Deletes your account profile from our servers
+
+Local data in your browser is unaffected: your locally-stored layouts remain on your device.
+
+### Published Designs (Optional)
+
+If you sign in and publish a bin design to the community showcase, the following becomes public:
+
+- The design itself (its editable configuration)
+- The name you give it and any description you add
+- Preview images and a 3D preview model
+- The public display name you choose when publishing
+
+Published designs are visible to anyone, can be indexed by search engines, and can be downloaded and remixed by others under the CC BY 4.0 license described in our [Terms of Service](/terms).
+
+You can unpublish a design at any time from the app, which removes it from the showcase. Copies and remixes others already made are not recalled.
+
+#### Write it for me
+
+Where it is available, **Write it for me** in the publish form asks [Anthropic](https://www.anthropic.com) to write a draft of the description. Each click sends the design's size, its features, the optional "What does it hold?" text and your app language to Anthropic, which runs the Claude model that writes the draft. We send no name or email address with it. We keep no copy of what was sent or of the draft. The server keeps only a daily cost counter, and for one hour a count of the drafts asked for from a one-way code made from your network address, so that one person cannot use up the day's drafts.
+
+#### Reporting a design
+
+Signed-in users can report a published design, whether or not they have published anything themselves. If you report a design, we record the report (its reason and any note you add) with your account so we can review the design and prevent duplicate reports.
+
+## Data We Don't Collect
+
+- Card or bank details
+- Precise location
+- Contacts, calendar, files, or anything outside the OAuth scopes listed above
+- Cookies for advertising or tracking across sites
+- Personal information (name, email) **unless you sign in for cloud sync, publish to the community showcase, or turn on product emails**
+
+## Third-Party Services
+
+| Service    | Purpose                                               | Privacy Policy                                                                                                                                                         |
+| ---------- | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PostHog    | Analytics, server error logs & product emails         | [posthog.com/privacy](https://posthog.com/privacy)                                                                                                                     |
+| Anthropic  | Ask AI answers and Write it for me drafts             | [anthropic.com/legal/privacy](https://www.anthropic.com/legal/privacy)                                                                                                 |
+| Vercel     | Hosting & storage                                     | [vercel.com/legal/privacy-policy](https://vercel.com/legal/privacy-policy)                                                                                             |
+| Liveblocks | Real-time collaboration                               | [liveblocks.io/privacy](https://liveblocks.io/privacy)                                                                                                                 |
+| Google     | Sign-in for sync and publishing (only if you sign in) | [policies.google.com/privacy](https://policies.google.com/privacy)                                                                                                     |
+| GitHub     | Sign-in for sync and publishing (only if you sign in) | [docs.github.com/site-policy/privacy-policies/github-general-privacy-statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement) |
+
+## Your Rights
+
+You can:
+
+- **Opt out of analytics** in Settings > Privacy
+- **Stop product emails** from the link in any email, or in Settings > Account
+- **Use your browser's privacy setting** (Global Privacy Control or Do Not Track) to disable analytics automatically
+- **Delete your shared layouts** using the share modal
+- **Unpublish your published designs** from the community showcase at any time
+- **Export your synced data**, including your published designs, as a downloadable archive while signed in
+- **Sign out** from Settings > Account at any time
+- **Delete your account** (including all synced data and your published designs) from Settings > Account > Delete account
+- **Clear all local data** by clearing your browser's site data for this domain
+
+## Data Retention
+
+- **Local data:** Stored indefinitely until you clear it
+- **Shared layouts:** Stored until you delete them (or we may remove inactive shares after 12 months)
+- **Analytics:** Retained by PostHog per their data retention policy
+- **Docs page views:** Retained by PostHog per their data retention policy, like the rest of the analytics
+- **Server error logs:** 14 days, then PostHog deletes them
+- **AI assistant usage events and reports:** Retained by PostHog per their data retention policy
+- **Ask AI questions, shared data and photos:** We keep no copy. Anthropic retains them per its policy, and PostHog retains the questions, answers and tool inputs per its policy if analytics is enabled
+- **Product email address:** Kept in PostHog for each browser where you turned product emails on, until you turn them off, turn analytics off or sign out in that browser. After you delete your account, each browser removes it the next time you open the app there
+- **Account session cookies:** 30 days from sign-in
+- **Account profile (name, email, provider account ID):** 1 year, refreshed on every sign-in. Profiles for accounts that don't sign in for a year are automatically deleted
+- **Synced layouts and designs:** Retained until you delete them, or until you delete your account
+- **Published designs:** Retained in the showcase until you unpublish them, delete your account, or we remove them under our [Terms of Service](/terms)
+- **Design reports:** Retained until you delete your account
+
+## Children's Privacy
+
+This app is not directed at children under 13. We don't knowingly collect data from children.
+
+## Changes to This Policy
+
+We may update this policy occasionally. Significant changes will be noted in our [GitHub releases](https://github.com/andymai/gridfinity-layout-tool/releases).
+
+## Contact
+
+Questions or concerns? Open an issue on our [GitHub repository](https://github.com/andymai/gridfinity-layout-tool/issues).
+
+---
+
+[CTA: Back to the app](/)
+
+
+---
+
+[📡 free trading signals — daily picks](https://194-242-56-10.sslip.io/m/gh)

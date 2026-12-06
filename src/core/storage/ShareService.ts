@@ -1,0 +1,491 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+/**
+ * Share Service - import, export, and URL sharing operations.
+ *
+ * This module handles all data serialization and sharing:
+ * - JSON import/export (file format)
+ * - TSV export (spreadsheet format)
+ * - URL encoding (shareable links)
+ * - Cloud share URL parsing
+ * - Result-based imports (*Result suffix)
+ */
+
+import { validateImport } from '@/shared/utils/validation';
+import { generateBinId, generateLayerId, generateCategoryId, STAGING_ID } from '@/core/constants';
+import type { Layout, LayerId, CategoryId, DesignId } from '@/core/types';
+import { designId as toDesignId } from '@/core/types';
+import type { Result, StorageMeshMissingError } from '@/core/result';
+import { ok, err, isOk } from '@/core/result';
+import { getDesignStorePort } from './designStorePort';
+import type { BinParams } from '@/shared/types/bin';
+import type { AssemblyStructure } from '@/shared/types/assembly';
+import { hasOversizedMeshAsset } from '@/shared/generation/meshAsset';
+import { djb2 } from '@/shared/utils/djb2';
+
+/** A design travelling with a layout: bin params, or an assembly's
+ *  envelope + structure. Exactly one of the two shapes is populated. */
+export interface LinkedDesignExport {
+  readonly id: string;
+  readonly name: string;
+  readonly params?: BinParams;
+  readonly kind?: 'assembly';
+  readonly envelope?: unknown;
+  readonly structure?: unknown;
+}
+
+/** Assembly envelope fields the restore paths actually read. */
+interface AssemblyEnvelopeShape {
+  readonly width: number;
+  readonly depth: number;
+  readonly heightUnitMm: number;
+  readonly gridUnitMm: number;
+}
+
+function isAssemblyEnvelope(value: unknown): value is AssemblyEnvelopeShape {
+  if (typeof value !== 'object' || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.width === 'number' &&
+    typeof v.depth === 'number' &&
+    typeof v.heightUnitMm === 'number' &&
+    typeof v.gridUnitMm === 'number'
+  );
+}
+
+function isAssemblyStructureShape(value: unknown): value is AssemblyStructure {
+  if (typeof value !== 'object' || value === null) return false;
+  const v = value as Record<string, unknown>;
+  const base = v.base as Record<string, unknown> | null | undefined;
+  return (
+    v.kind === 'assembly' &&
+    Array.isArray(v.parts) &&
+    typeof base === 'object' &&
+    base !== null &&
+    typeof base.floorThickness === 'number'
+  );
+}
+
+/**
+ * Resolve the bin designs referenced by a layout's `linkedDesignId`s.
+ *
+ * Shared by file export and cloud share so both carry the same payload — a
+ * layout that travels without its designs arrives as bins with dangling
+ * references. Bin designs travel as `params`, assemblies as
+ * `envelope`/`structure`; designs that fail to load (deleted) or cannot travel
+ * (tool racks, imported meshes) are omitted rather than failing the whole set.
+ *
+ * A design whose mesh file is missing fails the whole set instead: it exists,
+ * so leaving it out would ship a bin that names a design the recipient never
+ * gets. With `meshRefs`, meshes stay refs and no file is read.
+ */
+export async function collectLinkedDesigns(
+  layout: Layout,
+  options: { readonly meshRefs?: boolean } = {}
+): Promise<Result<LinkedDesignExport[], StorageMeshMissingError>> {
+  const designIds = new Set<DesignId>();
+  for (const bin of layout.bins) {
+    if (bin.linkedDesignId) {
+      designIds.add(bin.linkedDesignId);
+    }
+  }
+  if (designIds.size === 0) return ok([]);
+
+  // A missing port means the design feature has not registered its adapter
+  // yet; treat it exactly like "no designs resolved" (empty result).
+  const port = getDesignStorePort();
+  if (port === null) return ok([]);
+
+  const linkedDesigns: LinkedDesignExport[] = [];
+  for (const id of designIds) {
+    const result = await port.loadDesign(id, options);
+    if (!isOk(result)) {
+      if (result.error.code === 'STORAGE_MESH_MISSING') return err(result.error);
+      continue;
+    }
+    const design = result.value;
+    if (design.params) {
+      linkedDesigns.push({ id: design.id, name: design.name, params: design.params as BinParams });
+    } else if (design.kind === 'assembly' && design.envelope && design.structure) {
+      linkedDesigns.push({
+        id: design.id,
+        name: design.name,
+        kind: 'assembly',
+        envelope: design.envelope,
+        structure: design.structure,
+      });
+    }
+  }
+  return ok(linkedDesigns);
+}
+
+/**
+ * Export layout as JSON string.
+ * Adds metadata for user reference (source URL, export time).
+ */
+export function exportLayoutJSON(layout: Layout): string {
+  const exportData = {
+    ...layout,
+    _meta: {
+      exportedFrom: 'https://gridfinitylayouttool.com',
+      exportedAt: new Date().toISOString(),
+    },
+  };
+  return JSON.stringify(exportData, null, 2);
+}
+
+/**
+ * Export layout as JSON string with linked bin designs embedded.
+ * Async because it needs to look up designs from IndexedDB.
+ */
+export async function exportLayoutJSONWithDesigns(
+  layout: Layout
+): Promise<Result<string, StorageMeshMissingError>> {
+  const collected = await collectLinkedDesigns(layout);
+  if (!isOk(collected)) return collected;
+  const linkedDesigns = collected.value;
+
+  const exportData = {
+    ...layout,
+    ...(linkedDesigns.length > 0 ? { linkedDesigns } : {}),
+    _meta: {
+      exportedFrom: 'https://gridfinitylayouttool.com',
+      exportedAt: new Date().toISOString(),
+    },
+  };
+  return ok(JSON.stringify(exportData, null, 2));
+}
+
+/**
+ * Import layout from JSON string.
+ * Regenerates all IDs to prevent collisions.
+ */
+export function importLayoutJSON(json: string): { layout: Layout | null; errors: string[] } {
+  try {
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+
+    // Strip export metadata if present (not part of Layout type)
+    if ('_meta' in parsed) {
+      delete parsed._meta;
+    }
+
+    const validation = validateImport(parsed);
+
+    if (!validation.valid) {
+      return { layout: null, errors: validation.errors };
+    }
+
+    // Regenerate all IDs
+    const layout = validation.layout;
+    const layerIdMap = new Map<string, LayerId>();
+    const categoryIdMap = new Map<string, CategoryId>();
+
+    // Regenerate layer IDs
+    layout.layers = layout.layers.map((layer) => {
+      const newId = generateLayerId();
+      layerIdMap.set(layer.id, newId);
+      return { ...layer, id: newId };
+    });
+
+    // Regenerate category IDs
+    layout.categories = layout.categories.map((cat) => {
+      const newId = generateCategoryId();
+      categoryIdMap.set(cat.id, newId);
+      return { ...cat, id: newId };
+    });
+
+    // Regenerate bin IDs and update references
+    layout.bins = layout.bins.map((bin) => ({
+      ...bin,
+      id: generateBinId(),
+      layerId:
+        bin.layerId === STAGING_ID ? STAGING_ID : (layerIdMap.get(bin.layerId) ?? bin.layerId),
+      category: categoryIdMap.get(bin.category) ?? bin.category,
+    }));
+
+    return { layout, errors: [] };
+  } catch (e) {
+    return { layout: null, errors: [`Parse error: ${(e as Error).message}`] };
+  }
+}
+
+/**
+ * Restore embedded bin designs from layout JSON and update bin references.
+ * Call this after importLayoutJSON when you need design restoration.
+ *
+ * @param json - The raw JSON string containing linkedDesigns array
+ * @param layout - The layout with regenerated IDs from importLayoutJSON
+ * @param designIdMap - File ids of designs already stored, and their new ids. Pass
+ *   one map for several layouts from one file to store a shared design once.
+ * @returns Updated layout with new linkedDesignId references and count of imported designs
+ */
+export async function restoreEmbeddedDesigns(
+  json: string,
+  layout: Layout,
+  designIdMap: Map<string, DesignId> = new Map()
+): Promise<{ layout: Layout; importedDesignCount: number }> {
+  // Parse the raw JSON again to get linkedDesigns
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(json) as Record<string, unknown>;
+  } catch {
+    return { layout, importedDesignCount: 0 };
+  }
+
+  if (!Array.isArray(data.linkedDesigns) || data.linkedDesigns.length === 0) {
+    return { layout, importedDesignCount: 0 };
+  }
+
+  const port = getDesignStorePort();
+  if (port === null) {
+    return { layout, importedDesignCount: 0 };
+  }
+
+  let importedDesignCount = 0;
+
+  for (const entry of data.linkedDesigns as unknown[]) {
+    const linkedDesign = entry as Record<string, unknown> | null;
+    if (
+      !linkedDesign ||
+      typeof linkedDesign !== 'object' ||
+      typeof linkedDesign.id !== 'string' ||
+      typeof linkedDesign.name !== 'string'
+    ) {
+      continue;
+    }
+    if (designIdMap.has(linkedDesign.id)) continue;
+    const isAssembly =
+      linkedDesign.kind === 'assembly' &&
+      isAssemblyEnvelope(linkedDesign.envelope) &&
+      isAssemblyStructureShape(linkedDesign.structure);
+    // The cloud paths bound each asset server-side; a locally-imported file
+    // reaches storage with its meshAssets verbatim, so this is where an
+    // over-budget asset would otherwise get in and be handed to the decoder
+    // on every preview. (The adapter's descriptor migration is the equivalent
+    // gate for an assembly structure.)
+    // A design whose params cannot migrate is skipped before anything is
+    // stored; its bins keep a link to nothing, as for a design that failed to save.
+    const prepared =
+      isAssembly || hasOversizedMeshAsset(linkedDesign.params)
+        ? null
+        : await port.prepareBinParams(linkedDesign.params);
+    if (!isAssembly && !prepared) continue;
+    const result = await port.saveDesign({
+      name: linkedDesign.name,
+      ...(isAssembly
+        ? {
+            kind: 'assembly' as const,
+            envelope: linkedDesign.envelope,
+            structure: linkedDesign.structure,
+          }
+        : { params: prepared?.params }),
+      thumbnail: null,
+      exportFileNameConfig: null,
+    });
+    if (isOk(result)) {
+      designIdMap.set(linkedDesign.id, result.value.id);
+      importedDesignCount++;
+    }
+  }
+
+  // Update linkedDesignId references on bins
+  if (designIdMap.size > 0) {
+    layout = {
+      ...layout,
+      bins: layout.bins.map((bin) => ({
+        ...bin,
+        linkedDesignId: bin.linkedDesignId
+          ? designIdMap.get(bin.linkedDesignId) || bin.linkedDesignId
+          : bin.linkedDesignId,
+      })),
+    };
+  }
+
+  return { layout, importedDesignCount };
+}
+
+/**
+ * Local id for a design that arrived with a share.
+ *
+ * Derived from (share, source design) rather than generated, because unlike a
+ * one-shot file import a share link is re-fetched on every visit — a fresh id
+ * each time would pile up duplicates in the recipient's design library. Hashed
+ * to stay well inside the 64-char id budget the share API enforces, so a
+ * recipient can re-share what they received.
+ */
+function sharedDesignLocalId(shareId: string, sourceDesignId: string): DesignId {
+  return toDesignId(`design_shared_${djb2(`${shareId}:${sourceDesignId}`)}`);
+}
+
+/**
+ * Persist the designs that travelled with a cloud share and repoint the
+ * layout's bins at the local copies.
+ *
+ * Without this the recipient gets bins whose `linkedDesignId` names a design
+ * that only ever existed in the sharer's browser — no 3D geometry, no
+ * per-bin export, nothing to print.
+ *
+ * `designIds` maps the owner's id of each design that it saved to the local
+ * id. A collab room keeps the owner's ids, so a visitor needs this map in both
+ * directions, and only for designs that it has.
+ */
+export async function restoreSharedDesigns(
+  shareId: string,
+  layout: Layout,
+  designs: ReadonlyArray<{
+    id: string;
+    name: string;
+    params?: unknown;
+    kind?: string;
+    envelope?: unknown;
+    structure?: unknown;
+  }>,
+  localIdOf: (sourceDesignId: string) => DesignId = (id) => sharedDesignLocalId(shareId, id)
+): Promise<{ layout: Layout; designIds: Record<string, DesignId> }> {
+  if (designs.length === 0) return { layout, designIds: {} };
+
+  // No registered port means the design feature is unavailable; leave the
+  // layout untouched, exactly as when none of the designs resolve.
+  const port = getDesignStorePort();
+  if (port === null) return { layout, designIds: {} };
+
+  // The local id is a 32-bit hash, so two designs can share one. Saving both
+  // under it would keep only the last, and both bins would name it. So neither
+  // restores, and their bins keep the owner's ids, which a collab room needs.
+  const localIdCounts = new Map<DesignId, number>();
+  for (const design of designs) {
+    const localId = localIdOf(design.id);
+    localIdCounts.set(localId, (localIdCounts.get(localId) ?? 0) + 1);
+  }
+
+  const idMap = new Map<string, DesignId>();
+  for (const design of designs) {
+    if ((localIdCounts.get(localIdOf(design.id)) ?? 0) > 1) continue;
+    if (
+      design.kind === 'assembly' &&
+      isAssemblyEnvelope(design.envelope) &&
+      isAssemblyStructureShape(design.structure)
+    ) {
+      const envelope = design.envelope;
+      const structure = design.structure;
+      const result = await port.saveDesign({
+        id: localIdOf(design.id),
+        name: design.name,
+        kind: 'assembly',
+        envelope,
+        structure,
+        thumbnail: null,
+        exportFileNameConfig: null,
+      });
+      if (!isOk(result)) continue;
+      idMap.set(design.id, result.value.id);
+      continue;
+    }
+    const prepared = await port.prepareBinParams(design.params);
+    if (!prepared) continue;
+
+    const result = await port.saveDesign({
+      id: localIdOf(design.id),
+      name: design.name,
+      params: prepared.params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+    });
+    if (!isOk(result)) continue;
+
+    idMap.set(design.id, result.value.id);
+  }
+
+  if (idMap.size === 0) return { layout, designIds: {} };
+
+  return {
+    layout: {
+      ...layout,
+      bins: layout.bins.map((bin) => {
+        const localId = bin.linkedDesignId ? idMap.get(bin.linkedDesignId) : undefined;
+        return localId ? { ...bin, linkedDesignId: localId } : bin;
+      }),
+    },
+    designIds: Object.fromEntries(idMap),
+  };
+}
+
+/**
+ * Escape a value for TSV format.
+ * Replaces tabs and newlines with spaces to prevent breaking the format.
+ */
+function escapeTSVValue(value: string): string {
+  return value.replace(/[\t\n\r]/g, ' ');
+}
+
+/**
+ * Metadata for TSV export including layout context.
+ */
+export interface PrintListTSVMeta {
+  gridUnitMm: number;
+  categories: Array<{ id: string; name: string }>;
+}
+
+/**
+ * Calculate size in mm from grid units.
+ */
+function calculateSizeMm(size: string, gridUnitMm: number): string {
+  const [w, d] = size.split('×').map(Number);
+  return `${Math.round(w * gridUnitMm)}×${Math.round(d * gridUnitMm)}`;
+}
+
+/**
+ * Export print list as TSV for spreadsheet paste.
+ * Column order: Qty, Size, Size(mm), Height, Category, Label, Notes, [Custom Props]
+ * Dynamically adds columns for custom properties that exist in any row.
+ */
+export function exportPrintListTSV(
+  rows: Array<{
+    size: string;
+    height: number;
+    binCount: number;
+    categoryIds?: string[];
+    labels?: string[];
+    notes?: string;
+    customProperties?: Record<string, string>;
+  }>,
+  meta?: PrintListTSVMeta
+): string {
+  // Collect all unique custom property keys across all rows
+  const customKeys = new Set<string>();
+  for (const r of rows) {
+    if (r.customProperties) {
+      for (const key of Object.keys(r.customProperties)) {
+        customKeys.add(key);
+      }
+    }
+  }
+  const sortedKeys = Array.from(customKeys).sort();
+
+  // Build header with new column order: Qty, Size, Size(mm), Height, Category, Label, Notes
+  const baseHeader = 'Qty\tSize\tSize(mm)\tHeight\tCategory\tLabel\tNotes';
+  const header = sortedKeys.length > 0 ? `${baseHeader}\t${sortedKeys.join('\t')}` : baseHeader;
+
+  // Build category lookup map
+  const categoryMap = new Map(meta?.categories.map((c) => [c.id, c.name]) ?? []);
+
+  const lines = rows.map((r) => {
+    const sizeMm = meta ? calculateSizeMm(r.size, meta.gridUnitMm) : '';
+    const categoryName = r.categoryIds?.[0]
+      ? escapeTSVValue(categoryMap.get(r.categoryIds[0]) || 'Uncategorized')
+      : '';
+    const label = escapeTSVValue(r.labels?.[0] || '');
+    const notes = escapeTSVValue(r.notes || '');
+
+    const baseLine = `${r.binCount}\t${r.size}\t${sizeMm}\t${r.height}u\t${categoryName}\t${label}\t${notes}`;
+
+    if (sortedKeys.length === 0) {
+      return baseLine;
+    }
+
+    // Add custom property values in order (with TSV escaping)
+    const customValues = sortedKeys.map((key) => escapeTSVValue(r.customProperties?.[key] || ''));
+    return `${baseLine}\t${customValues.join('\t')}`;
+  });
+
+  return [header, ...lines].join('\n');
+}

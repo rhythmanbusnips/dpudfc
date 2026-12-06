@@ -1,0 +1,148 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+/**
+ * Return staged bins to a layer at their own x and y, in one store update.
+ * Each bin is checked as `bin.update` checks a layer change, with the bins
+ * before it already back, and one that does not fit stays in the stash. A loop
+ * of `bin.update` gives the same result with one store update and one full
+ * validation per bin.
+ */
+
+import { ok, err, validationInvalidLayer } from '@/core/result';
+import { STAGING_ID } from '@/core/constants';
+import { canPlaceBin } from '@/shared/utils/validation';
+import { insideDrawer } from '@/shared/utils/validationPlacement';
+import { footprintsOverlap } from '@/shared/utils/collision';
+import { placedSlant } from '@/shared/utils/placedSlant';
+import { getRestingStack, newViolations, resolveRestingStack } from '@/shared/utils/restingStack';
+import type { Bin, Layout } from '@/core/types';
+import { binId as toBinId, layerId as toLayerId } from '@/core/types';
+import { defineCommand } from '../../defineCommand';
+import { binRestoreFromStagingSchema } from '@/core/cqrs/validation/schemas';
+import { cellKeys } from '@/shared/utils/restingStack';
+
+/** The bins with a free footprint, each after the ones kept before it. */
+function freeFootprints(layout: Layout, placed: readonly Bin[], restored: readonly Bin[]): Bin[] {
+  const byCell = new Map<string, Bin[]>();
+  const file = (bin: Bin): void => {
+    for (const key of cellKeys(bin)) {
+      const filed = byCell.get(key);
+      if (filed) filed.push(bin);
+      else byCell.set(key, [bin]);
+    }
+  };
+  const layerId = restored[0].layerId;
+  for (const bin of placed) if (bin.layerId === layerId) file(bin);
+
+  return restored.filter((bin) => {
+    const hit = cellKeys(bin).some((key) =>
+      byCell.get(key)?.some((other) => footprintsOverlap(bin, other))
+    );
+    if (hit || !insideDrawer(bin, layout).valid) return false;
+    file(bin);
+    return true;
+  });
+}
+
+/**
+ * The bins that fit, found without a full check per bin, or null where that
+ * could give a different answer. With no clearance, no bin can rest on
+ * clearance; each returned bin only raises the stacks above it, so when they
+ * all stay in the drawer together, each did so in turn. With no slant, no end
+ * support needs room.
+ */
+function fitAtOnce(layout: Layout, placed: readonly Bin[], restored: readonly Bin[]): Bin[] | null {
+  const all = [...placed, ...restored];
+  if (all.some((b) => (b.clearanceHeight ?? 0) > 0 || placedSlant(b, layout) !== null)) {
+    return null;
+  }
+
+  const free = freeFootprints(layout, placed, restored);
+  const before = getRestingStack(layout.bins, layout.layers);
+  const after = resolveRestingStack([...placed, ...free], layout.layers);
+  return newViolations(before, after, layout.drawer.height).length === 0 ? free : null;
+}
+
+function fitInTurn(layout: Layout, placed: readonly Bin[], restored: readonly Bin[]): Bin[] {
+  // Grown only by appending: the resting-stack cache keys on the array and its
+  // length, so a bin replaced in place would read a stale stack.
+  const bins = [...placed];
+  const current: Layout = { ...layout, bins };
+  const fitted: Bin[] = [];
+  for (const bin of restored) {
+    const placement = canPlaceBin(
+      {
+        x: bin.x,
+        y: bin.y,
+        width: bin.width,
+        depth: bin.depth,
+        height: bin.height,
+        clearanceHeight: bin.clearanceHeight,
+        linkedDesignId: bin.linkedDesignId,
+        slant: bin.slant,
+        halfTurned: bin.halfTurned,
+        cellMask: bin.cellMask,
+        extendToMargin: bin.extendToMargin,
+        marginTaper: bin.marginTaper,
+        overhang: bin.overhang,
+      },
+      bin.layerId,
+      current,
+      bin.id
+    );
+    if (!placement.valid) continue;
+    bins.push(bin);
+    fitted.push(bin);
+  }
+  return fitted;
+}
+
+export const restoreBinsFromStaging = defineCommand({
+  type: 'bin.restoreFromStaging',
+  aggregate: 'layout',
+  aggregateId: () => 'layout',
+  payload: binRestoreFromStagingSchema,
+  emitted: 'bin.restoredFromStaging',
+  schemaVersion: 1,
+  middleware: { undoCapture: true, validate: true, analytics: true },
+  handle: (payload, ctx) => {
+    const layout = ctx.aggregate;
+    const layerId = toLayerId(payload.layerId);
+    if (!layout.layers.some((l) => l.id === layerId)) {
+      return err(validationInvalidLayer(layerId));
+    }
+
+    const staged = new Map(
+      layout.bins.filter((b) => b.layerId === STAGING_ID).map((b) => [b.id, b])
+    );
+    const restored: Bin[] = [];
+    for (const id of new Set(payload.ids.map(toBinId))) {
+      const bin = staged.get(id);
+      if (bin) restored.push({ ...bin, layerId, overhang: undefined });
+    }
+
+    const placed = layout.bins.filter((b) => b.layerId !== STAGING_ID);
+    const fitted =
+      restored.length === 0
+        ? []
+        : (fitAtOnce(layout, placed, restored) ?? fitInTurn(layout, placed, restored));
+
+    const moves = fitted.map((bin) => {
+      const previousOverhang = staged.get(bin.id)?.overhang;
+      return previousOverhang === undefined ? { id: bin.id } : { id: bin.id, previousOverhang };
+    });
+
+    return ok({
+      value: moves.length,
+      event: { payload: { layerId, moves } },
+    });
+  },
+  apply: (event, draft) => {
+    if (event.payload.moves.length === 0) return;
+    const ids = new Set(event.payload.moves.map((m) => m.id));
+    for (const bin of draft.bins) {
+      if (!ids.has(bin.id)) continue;
+      bin.layerId = event.payload.layerId;
+      if (bin.overhang !== undefined) bin.overhang = undefined;
+    }
+  },
+});

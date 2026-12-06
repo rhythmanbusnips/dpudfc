@@ -1,0 +1,68 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+/**
+ * The layout owns the designer's grid units (X and Y), height unit, magnet
+ * anchor and low-profile base, so a designed bin mates with the baseplate. This
+ * hook copies them into the designer's BinParams when either store changes.
+ *
+ * The copy pushes no undo entry: the user changed the layout, not the design.
+ */
+
+import { useEffect } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { useLayoutStore } from '@/core/store/layout';
+import { withLayoutUnits } from '@/shared/generation/layoutUnits';
+import type { LayoutUnits } from '@/shared/generation/layoutUnits';
+import { useDesignerStore } from '../store';
+import { setPendingMeshCache } from '../store/helpers';
+
+function syncParams(layout: LayoutUnits, alreadyRegenerating: boolean): void {
+  const { params, generation } = useDesignerStore.getState();
+  const synced = withLayoutUnits(params, layout);
+  if (synced === params) return;
+
+  // The pending mesh has the old units, so it must not attach to the next undo
+  // entry.
+  setPendingMeshCache(null);
+
+  useDesignerStore.setState({
+    params: synced,
+    generation: {
+      ...generation,
+      epoch: alreadyRegenerating ? generation.epoch : generation.epoch + 1,
+    },
+  });
+}
+
+export function useSyncPhysicalUnits(): void {
+  const { gridUnitMm, gridUnitMmY, heightUnitMm, magnetAnchor, lowProfileBase } = useLayoutStore(
+    useShallow((state) => ({
+      gridUnitMm: state.layout.gridUnitMm,
+      gridUnitMmY: state.layout.gridUnitMmY,
+      heightUnitMm: state.layout.heightUnitMm,
+      magnetAnchor: state.layout.magnetAnchor,
+      lowProfileBase: state.layout.lowProfileBase,
+    }))
+  );
+
+  useEffect(() => {
+    syncParams({ gridUnitMm, gridUnitMmY, heightUnitMm, magnetAnchor, lowProfileBase }, false);
+  }, [gridUnitMm, gridUnitMmY, heightUnitMm, magnetAnchor, lowProfileBase]);
+
+  // The effect above runs only when the LAYOUT changes. A design load, a version
+  // restore and an undo replace the params with the units of the saved state,
+  // and the preview and the export would then use a pitch the drawer does not
+  // have. A replacement that bumped the epoch already regenerates from the
+  // synced params. A cache-hit undo does not, and its cached mesh has the old
+  // units.
+  useEffect(
+    () =>
+      useDesignerStore.subscribe((state, prev) => {
+        if (state.params === prev.params) return;
+        syncParams(
+          useLayoutStore.getState().layout,
+          state.generation.epoch !== prev.generation.epoch
+        );
+      }),
+    []
+  );
+}

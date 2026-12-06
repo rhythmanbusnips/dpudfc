@@ -1,0 +1,110 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { render, screen } from '@testing-library/react';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { LabsTab } from './LabsTab';
+
+const mockToggleFeature = vi.hoisted(() => vi.fn());
+const mockEnabledFeatures = vi.hoisted((): Record<string, boolean> => ({ binDesigner: true }));
+const mockFeatures = vi.hoisted(() => ({
+  toggleable: [
+    {
+      id: 'binDesigner',
+      titleKey: 'labs.binDesigner.title',
+      descriptionKey: 'labs.binDesigner.desc',
+    },
+  ] as Array<{ id: string; titleKey: string; descriptionKey: string }>,
+}));
+
+vi.mock('@/i18n', async () => await import('@/test/mocks/i18nEcho'));
+
+vi.mock('zustand/shallow', () => ({
+  useShallow: (fn: unknown) => fn,
+}));
+
+vi.mock('@/core/store', () => ({
+  useLabsStore: (selector: (state: Record<string, unknown>) => unknown) =>
+    selector({
+      toggleFeature: mockToggleFeature,
+      preferences: { enabledFeatures: mockEnabledFeatures },
+    }),
+}));
+
+vi.mock('@/core/labs', () => ({
+  get FEATURE_FLAGS() {
+    return mockFeatures.toggleable;
+  },
+}));
+
+vi.mock('@/features/labs/components', () => ({
+  FeatureCard: ({
+    feature,
+    isEnabled,
+    onToggle,
+  }: {
+    feature: { titleKey: string };
+    isEnabled: boolean;
+    onToggle: () => void;
+  }) => (
+    <div
+      data-testid="feature-card"
+      data-enabled={isEnabled}
+      role="button"
+      tabIndex={0}
+      onClick={onToggle}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onToggle();
+        }
+      }}
+    >
+      {feature.titleKey}
+    </div>
+  ),
+  SparklesIcon: ({ className }: { className?: string }) => (
+    <svg className={className} data-testid="sparkles-icon" />
+  ),
+  EngineSelector: () => <div data-testid="engine-selector">Engine Selector</div>,
+  KERNEL_FEATURE_IDS: ['brepkit_kernel'] as const,
+}));
+
+const BIN_DESIGNER_CARD = {
+  id: 'binDesigner',
+  titleKey: 'labs.binDesigner.title',
+  descriptionKey: 'labs.binDesigner.desc',
+};
+
+afterEach(() => {
+  mockFeatures.toggleable = [BIN_DESIGNER_CARD];
+  mockToggleFeature.mockClear();
+});
+
+describe('LabsTab', () => {
+  it('renders labs heading', () => {
+    render(<LabsTab />);
+    expect(screen.getByText('settings.labs')).toBeInTheDocument();
+  });
+
+  it('renders feature cards', () => {
+    render(<LabsTab />);
+    expect(screen.getByTestId('feature-card')).toBeInTheDocument();
+  });
+
+  it('FeatureCard receives correct isEnabled and onToggle props', () => {
+    mockEnabledFeatures.binDesigner = true;
+    render(<LabsTab />);
+    const card = screen.getByTestId('feature-card');
+    expect(card).toHaveAttribute('data-enabled', 'true');
+  });
+
+  it('renders empty state when no toggleable features', () => {
+    mockFeatures.toggleable = [];
+    render(<LabsTab />);
+    expect(screen.getByText('settings.labsEmpty')).toBeInTheDocument();
+  });
+
+  it('renders the EngineSelector', () => {
+    render(<LabsTab />);
+    expect(screen.getByTestId('engine-selector')).toBeInTheDocument();
+  });
+});

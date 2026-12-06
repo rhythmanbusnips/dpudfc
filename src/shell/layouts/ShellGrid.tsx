@@ -1,0 +1,39 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { Suspense } from 'react';
+import { DesignsTrayButton } from '@/features/design-linking/components/DesignsTrayButton';
+import { Grid } from '@/features/grid-editor';
+import { lazyWithRetry, namedExport } from '@/shared/utils/lazyWithRetry';
+import { CollabGridOverlay } from '@/shell/Collab/CollabGridOverlay';
+
+const MobileGridToolbar = lazyWithRetry(() =>
+  import('@/shell/Mobile').then(namedExport('MobileGridToolbar'))
+);
+
+const BinDesignButton = lazyWithRetry(() =>
+  import('@/features/design-linking/components/BinDesignButton').then(
+    namedExport('BinDesignButton')
+  )
+);
+
+const renderToolbarAction = (narrow: boolean) => <DesignsTrayButton narrow={narrow} />;
+
+interface ShellGridProps {
+  shouldShowDrawTutorial: boolean;
+}
+
+/** `Grid` with the shell-owned slots bound: the mobile toolbar, the collab overlays and the selected bin's design button. */
+export function ShellGrid({ shouldShowDrawTutorial }: ShellGridProps) {
+  return (
+    <Grid
+      shouldShowDrawTutorial={shouldShowDrawTutorial}
+      renderMobileToolbar={(fitToScreen) => <MobileGridToolbar onFitToScreen={fitToScreen} />}
+      collabOverlay={<CollabGridOverlay />}
+      renderSelectedBinAction={(bin) => (
+        <Suspense fallback={null}>
+          <BinDesignButton bin={bin} />
+        </Suspense>
+      )}
+      renderToolbarAction={renderToolbarAction}
+    />
+  );
+}

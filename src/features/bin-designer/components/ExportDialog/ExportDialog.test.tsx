@@ -1,0 +1,1071 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent, act } from '@testing-library/react';
+import { ExportDialog } from '@/features/bin-designer/components/ExportDialog';
+import { useDesignerStore } from '@/features/bin-designer/store/designer';
+import { useDesignPreviewStore } from '@/features/bin-designer/store/designPreview';
+import {
+  DEFAULT_BIN_PARAMS,
+  DEFAULT_GENERATION_STATE,
+  DEFAULT_UI_STATE,
+} from '@/features/bin-designer/constants/defaults';
+import { DEFAULT_LID_HINGE_CONFIG } from '@/features/bin-designer/types/lid';
+import { makeUniformLipCells } from '@/features/bin-designer/types/featureColors';
+import { DEFAULT_EXPORT_FILE_NAME_CONFIG } from '@/features/bin-designer/utils/fileNaming';
+import { ok } from '@/core/result';
+import type * as ToastStore from '@/core/store/toast';
+import type * as DesignerStorage from '@/features/bin-designer/storage/DesignerStorage';
+import type * as SharedExportDialog from '@/shared/components/ExportDialog';
+import type { TryBuild } from '@/features/bin-designer/utils/findBuildCause';
+import type { ExportCauseSearch } from '@/features/bin-designer/hooks/useExport';
+
+const mockDownloadBin = vi.fn().mockResolvedValue(undefined);
+const mockDownloadSplit = vi.fn().mockResolvedValue(undefined);
+const mockAddToast = vi.fn();
+const mockOpenPublish = vi.fn();
+const mockLoadDesign = vi.fn();
+let mockShouldPromptSupport = false;
+const mockRecordExport = vi.fn();
+/** Split state the mocked hook reports; reset to "fits the bed" per test. */
+let mockSplitState = {
+  needsSplit: false,
+  fitsDiagonally: false,
+  keptWhole: false,
+  splitPieceCount: 1,
+};
+const mockDownloadPlates = vi.fn(async () => true);
+let mockFindCause: ExportCauseSearch | null = null;
+let mockPlates: { widthU: number; text: string }[] = [];
+
+vi.mock('@/core/store/toast', async (importOriginal) => {
+  const actual = await importOriginal<typeof ToastStore>();
+  return {
+    ...actual,
+    useToastStore: Object.assign(
+      (selector: (s: { addToast: typeof mockAddToast }) => unknown) =>
+        selector({ addToast: mockAddToast }),
+      { getState: () => ({ addToast: mockAddToast }) }
+    ),
+  };
+});
+
+vi.mock('@/features/bin-designer/hooks/useCommunityPublish', () => ({
+  useCommunityPublishEntry: () => ({
+    canPublish: true,
+    openPublish: mockOpenPublish,
+  }),
+}));
+
+vi.mock('@/features/bin-designer/storage/DesignerStorage', async (importOriginal) => {
+  const actual = await importOriginal<typeof DesignerStorage>();
+  return { ...actual, loadDesign: (...args: unknown[]) => mockLoadDesign(...args) };
+});
+
+vi.mock('@/shared/components/ExportDialog', async (importOriginal) => {
+  const actual = await importOriginal<typeof SharedExportDialog>();
+  return {
+    ...actual,
+    recordExport: () => mockRecordExport(),
+    claimSupportPrompt: () => mockShouldPromptSupport,
+  };
+});
+
+const mockTrackExportOpened = vi.hoisted(() => vi.fn());
+vi.mock('@/shared/analytics/posthog', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  trackExportOpened: mockTrackExportOpened,
+}));
+
+vi.mock('@/features/bin-designer/utils/designJson', () => ({
+  downloadDesignAsFile: vi.fn(async () => ({ ok: true, value: undefined })),
+}));
+
+vi.mock('@/features/bin-designer/hooks/useLabelPlateExport', () => ({
+  useLabelPlateExport: () => ({
+    plates: mockPlates,
+    isExporting: false,
+    canExport: true,
+    downloadPlates: mockDownloadPlates,
+    fetchPreviewStl: vi.fn(),
+  }),
+}));
+
+vi.mock('@/features/bin-designer/hooks/useExport', () => ({
+  useExport: () => ({
+    canExport: true,
+    engineReady: true,
+    isExporting: false,
+    isExportingBin: false,
+    estimates: {
+      volumeMm3: 15000,
+      gramsFilament: 18.6,
+      metersFilament: 5.02,
+      printTimeMinutes: 34,
+      cost: 0.47,
+    },
+    downloadBin: mockDownloadBin,
+    downloadSplit: mockDownloadSplit,
+    hasDividers: false,
+    needsSplit: mockSplitState.needsSplit,
+    fitsDiagonally: mockSplitState.fitsDiagonally,
+    keptWhole: mockSplitState.keptWhole,
+    splitPieceCount: mockSplitState.splitPieceCount,
+    maxGridUnits: 6,
+    findCause: mockFindCause,
+  }),
+}));
+
+function setupStore(overrides: Record<string, unknown> = {}) {
+  useDesignerStore.setState({
+    params: { ...DEFAULT_BIN_PARAMS },
+    designName: 'Untitled Bin',
+    exportFileNameConfig: { ...DEFAULT_EXPORT_FILE_NAME_CONFIG },
+    generation: {
+      ...DEFAULT_GENERATION_STATE,
+      status: 'complete',
+      mesh: {
+        vertices: new Float32Array(108),
+        normals: new Float32Array(108),
+        indices: new Uint32Array(36), // 12 triangles
+        edgeVertices: new Float32Array(0),
+        error: null,
+        timingMs: 10,
+      },
+      progress: 1,
+      epoch: 1,
+    },
+    ui: {
+      ...DEFAULT_UI_STATE,
+      exportDialogOpen: true,
+      wireframeMode: false,
+      designListOpen: false,
+      halfGridMode: false,
+    },
+    ...overrides,
+  });
+}
+
+describe('ExportDialog', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockSplitState = {
+      needsSplit: false,
+      fitsDiagonally: false,
+      keptWhole: false,
+      splitPieceCount: 1,
+    };
+    mockPlates = [];
+    mockFindCause = null;
+    setupStore();
+  });
+
+  it.each([
+    ['stl', 'STL'],
+    ['3mf', '3MF'],
+    ['step', 'STEP'],
+  ] as const)("offers the design's label plates beside the bin as %s", (format, label) => {
+    mockPlates = [{ widthU: 1, text: 'M3' }];
+    setupStore({ exportFileNameConfig: { ...DEFAULT_EXPORT_FILE_NAME_CONFIG, format } });
+    render(<ExportDialog />);
+
+    fireEvent.click(screen.getByRole('button', { name: `Download label plates (${label})` }));
+
+    expect(mockDownloadPlates).toHaveBeenCalledWith(format);
+  });
+
+  describe('a design with label plates', () => {
+    beforeEach(() => {
+      mockPlates = [{ widthU: 1, text: 'M3' }];
+      mockShouldPromptSupport = false;
+      mockDownloadBin.mockResolvedValue(true);
+      mockLoadDesign.mockResolvedValue(ok({ publishedId: 'Pub123456789' }));
+    });
+
+    const click = async (name: string | RegExp): Promise<void> => {
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name }));
+      });
+    };
+
+    it('keeps the plates on offer after the bin downloads, then closes', async () => {
+      render(<ExportDialog />);
+
+      await click(/download stl/i);
+      expect(useDesignerStore.getState().ui.exportDialogOpen).toBe(true);
+
+      await click('Download label plates (STL)');
+      expect(useDesignerStore.getState().ui.exportDialogOpen).toBe(false);
+    });
+
+    it('keeps the bin on offer after the plates download, then closes', async () => {
+      render(<ExportDialog />);
+
+      await click('Download label plates (STL)');
+      expect(useDesignerStore.getState().ui.exportDialogOpen).toBe(true);
+
+      await click(/download stl/i);
+      expect(useDesignerStore.getState().ui.exportDialogOpen).toBe(false);
+    });
+
+    it('counts a bin downloaded alone, and offers to publish when the dialog closes', async () => {
+      mockLoadDesign.mockResolvedValue(ok({ publishedId: undefined }));
+      localStorage.clear();
+      useDesignerStore.setState({ currentDesignId: 'design-1' });
+      render(<ExportDialog />);
+
+      await click(/download stl/i);
+      expect(mockRecordExport).toHaveBeenCalledTimes(1);
+      await click('Close dialog');
+
+      expect(useDesignerStore.getState().ui.exportDialogOpen).toBe(false);
+      await vi.waitFor(() =>
+        expect(mockAddToast).toHaveBeenCalledWith(
+          expect.objectContaining({ message: 'Nice bin. Share it with the community?' })
+        )
+      );
+    });
+
+    it('lets a plate download settling after a reopen leave the new dialog alone', async () => {
+      let settle = (_ok: boolean): void => undefined;
+      mockDownloadPlates.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            settle = resolve;
+          })
+      );
+      render(<ExportDialog />);
+
+      await click('Download label plates (STL)');
+      await click('Close dialog');
+      act(() => useDesignerStore.getState().setExportDialogOpen(true));
+      await act(async () => settle(true));
+      await click(/download stl/i);
+
+      expect(useDesignerStore.getState().ui.exportDialogOpen).toBe(true);
+      expect(
+        screen.getByRole('button', { name: 'Download label plates (STL)' })
+      ).toBeInTheDocument();
+    });
+
+    it('shows the support prompt only once both are downloaded', async () => {
+      mockShouldPromptSupport = true;
+      render(<ExportDialog />);
+
+      await click(/download stl/i);
+      expect(
+        screen.getByRole('button', { name: 'Download label plates (STL)' })
+      ).toBeInTheDocument();
+
+      await click('Download label plates (STL)');
+      expect(screen.queryByRole('button', { name: /download stl/i })).toBeNull();
+      expect(useDesignerStore.getState().ui.exportDialogOpen).toBe(true);
+    });
+  });
+
+  it('turns the download off while a design preview shows, and says why', () => {
+    useDesignPreviewStore.setState({
+      session: {
+        id: 1,
+        phase: 'open',
+        error: null,
+        params: useDesignerStore.getState().params,
+        proposal: useDesignerStore.getState().params,
+        generation: { status: 'complete', mesh: null, isDraft: false },
+        splitPieceMeshes: [],
+      },
+    });
+    render(<ExportDialog />);
+
+    expect(screen.getByRole('button', { name: /download stl/i })).toBeDisabled();
+    expect(screen.getByText('Apply or discard the preview first')).toBeInTheDocument();
+    useDesignPreviewStore.setState({ session: null });
+  });
+
+  it('offers the cause search after the worker refuses the export, and only then', async () => {
+    const { unmount } = render(<ExportDialog />);
+    expect(screen.queryByText('The export of this bin failed.')).toBeNull();
+    unmount();
+
+    const trial = vi.fn<TryBuild>().mockResolvedValue({ built: true });
+    mockFindCause = { trial, format: 'stl', split: false };
+    render(<ExportDialog />);
+    expect(screen.getByText('The export of this bin failed.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Find the cause' }));
+
+    expect(
+      await screen.findByText('The export works now. Download the bin again.')
+    ).toBeInTheDocument();
+    expect(trial).toHaveBeenCalledWith(useDesignerStore.getState().params, expect.any(AbortSignal));
+  });
+
+  it('hides the cause search while the dialog would send another export', () => {
+    const trial = vi.fn<TryBuild>();
+    mockFindCause = { trial, format: 'step', split: false };
+    const { unmount } = render(<ExportDialog />);
+    expect(screen.queryByText('The export of this bin failed.')).toBeNull();
+    unmount();
+
+    mockFindCause = { trial, format: 'stl', split: true };
+    render(<ExportDialog />);
+    expect(screen.queryByText('The export of this bin failed.')).toBeNull();
+  });
+
+  it('offers no plate download for a bin without label plates', () => {
+    render(<ExportDialog />);
+
+    expect(screen.queryByRole('button', { name: /Download label plates/ })).toBeNull();
+  });
+
+  it('does not render when dialog is closed', () => {
+    setupStore({
+      ui: {
+        ...DEFAULT_UI_STATE,
+        exportDialogOpen: false,
+        wireframeMode: false,
+        designListOpen: false,
+        halfGridMode: false,
+      },
+    });
+    const { container } = render(<ExportDialog />);
+    expect(container.innerHTML).toBe('');
+  });
+
+  it('renders when dialog is open', () => {
+    render(<ExportDialog />);
+    expect(screen.getByText('Export')).toBeInTheDocument();
+  });
+
+  it('shows file name preview in descriptive mode', () => {
+    render(<ExportDialog />);
+    // The file name from generateFileName with default 2x2x3 params
+    expect(screen.getByText(/gridfinity.*2x2x3/)).toBeInTheDocument();
+  });
+
+  it('shows print estimates', () => {
+    render(<ExportDialog />);
+    expect(screen.getByText('Filament')).toBeInTheDocument();
+    expect(screen.getByText('Weight')).toBeInTheDocument();
+    expect(screen.getByText('Time')).toBeInTheDocument();
+    expect(screen.getByText('Cost')).toBeInTheDocument();
+    expect(screen.getByText('$0.47')).toBeInTheDocument();
+  });
+
+  it('shows Download STL button by default', () => {
+    render(<ExportDialog />);
+    const button = screen.getByRole('button', { name: /download stl/i });
+    expect(button).toBeInTheDocument();
+    expect(button).not.toBeDisabled();
+  });
+
+  it('triggers downloadBin with stl format on button click', async () => {
+    render(<ExportDialog />);
+    const button = screen.getByRole('button', { name: /download stl/i });
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(mockDownloadBin).toHaveBeenCalledWith(
+      'stl',
+      expect.objectContaining({ style: 'descriptive' }),
+      'Untitled Bin'
+    );
+  });
+
+  it('shows format selector with STL, STEP, and 3MF options', () => {
+    render(<ExportDialog />);
+    expect(screen.getByText('STL')).toBeInTheDocument();
+    expect(screen.getByText('STEP')).toBeInTheDocument();
+    expect(screen.getByText('3MF')).toBeInTheDocument();
+  });
+
+  it('switches format to STEP and updates button text', () => {
+    render(<ExportDialog />);
+
+    fireEvent.click(screen.getByText('STEP'));
+
+    // Store should be updated
+    expect(useDesignerStore.getState().exportFileNameConfig.format).toBe('step');
+  });
+
+  it('switches format to 3MF and updates file extension', () => {
+    render(<ExportDialog />);
+
+    fireEvent.click(screen.getByText('3MF'));
+
+    expect(useDesignerStore.getState().exportFileNameConfig.format).toBe('3mf');
+  });
+
+  it('closes on close button click', () => {
+    render(<ExportDialog />);
+    const closeButton = screen.getByLabelText('Close dialog');
+    fireEvent.click(closeButton);
+    expect(useDesignerStore.getState().ui.exportDialogOpen).toBe(false);
+  });
+
+  it('toggles name style between descriptive and compact', () => {
+    render(<ExportDialog />);
+
+    // Initially descriptive
+    expect(screen.getByText(/gridfinity/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Compact'));
+
+    // Store should be updated
+    expect(useDesignerStore.getState().exportFileNameConfig.style).toBe('compact');
+
+    // Should show compact format
+    expect(screen.getByText(/gf_/)).toBeInTheDocument();
+  });
+
+  it('switches to custom mode and shows editable input', () => {
+    render(<ExportDialog />);
+
+    fireEvent.click(screen.getByText('Custom'));
+
+    // Store should be updated to custom with pre-filled name
+    const config = useDesignerStore.getState().exportFileNameConfig;
+    expect(config.style).toBe('custom');
+    expect(config.customName).toBe('gridfinity_2x2x3');
+
+    // Should show editable input
+    const input = screen.getByLabelText('Custom file name');
+    expect(input).toBeInTheDocument();
+    expect(input).toHaveValue('gridfinity_2x2x3');
+  });
+
+  it('updates custom name on input change', () => {
+    setupStore({
+      exportFileNameConfig: { style: 'custom', customName: 'my-bin', format: 'stl' },
+    });
+    render(<ExportDialog />);
+
+    const input = screen.getByLabelText('Custom file name');
+    fireEvent.change(input, { target: { value: 'new-bin-name' } });
+
+    expect(useDesignerStore.getState().exportFileNameConfig.customName).toBe('new-bin-name');
+  });
+
+  it('uses design name as prefix when set', () => {
+    setupStore({ designName: 'Screwdriver Bin' });
+    render(<ExportDialog />);
+
+    // Should show design name as prefix in descriptive mode
+    expect(screen.getByText(/Screwdriver Bin_2x2x3/)).toBeInTheDocument();
+  });
+
+  it('falls back to gridfinity prefix when design is Untitled Bin', () => {
+    setupStore({ designName: 'Untitled Bin' });
+    render(<ExportDialog />);
+
+    expect(screen.getByText(/gridfinity_2x2x3/)).toBeInTheDocument();
+  });
+
+  it('shows the format extension separately', () => {
+    render(<ExportDialog />);
+    expect(screen.getByText('.stl')).toBeInTheDocument();
+  });
+
+  it('shows triangle count', () => {
+    render(<ExportDialog />);
+    expect(screen.getByText('Triangles')).toBeInTheDocument();
+    expect(screen.getByText('12')).toBeInTheDocument();
+  });
+
+  it('has proper aria attributes', () => {
+    render(<ExportDialog />);
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    // Dialog.Root generates a dynamic titleId — just verify it's set
+    expect(dialog).toHaveAttribute('aria-labelledby');
+  });
+
+  it('shows all three style buttons', () => {
+    render(<ExportDialog />);
+    expect(screen.getByText('Descriptive')).toBeInTheDocument();
+    expect(screen.getByText('Compact')).toBeInTheDocument();
+    expect(screen.getByText('Custom')).toBeInTheDocument();
+  });
+
+  it('switches to custom mode when clicking the file name display', () => {
+    render(<ExportDialog />);
+
+    // In descriptive mode, the file name display should be clickable
+    const nameDisplay = screen.getByRole('button', { name: 'Custom file name' });
+    expect(nameDisplay.tagName).toBe('SPAN');
+
+    fireEvent.click(nameDisplay);
+
+    // Should switch to custom mode with pre-filled name
+    const config = useDesignerStore.getState().exportFileNameConfig;
+    expect(config.style).toBe('custom');
+    expect(config.customName).toBe('gridfinity_2x2x3');
+
+    // Should now show editable input
+    const input = screen.getByLabelText('Custom file name');
+    expect(input.tagName).toBe('INPUT');
+  });
+
+  it('shows 3D model section', () => {
+    render(<ExportDialog />);
+
+    // Check for section heading
+    expect(screen.getByText('3D model')).toBeInTheDocument();
+
+    // Check for description
+    expect(screen.getByText(/Export a printable 3D model file/i)).toBeInTheDocument();
+  });
+
+  it('format selector has proper radiogroup accessibility', () => {
+    render(<ExportDialog />);
+    const radiogroup = screen.getByRole('radiogroup', { name: 'Format' });
+    expect(radiogroup).toBeInTheDocument();
+
+    const radios = screen.getAllByRole('radio');
+    expect(radios).toHaveLength(3);
+
+    // Active radio (STL, second) has tabIndex 0, others have -1
+    expect(radios[0]).toHaveAttribute('tabindex', '-1'); // 3MF
+    expect(radios[1]).toHaveAttribute('tabindex', '0'); // STL (active)
+    expect(radios[2]).toHaveAttribute('tabindex', '-1'); // STEP
+  });
+
+  it('format selector supports arrow key navigation', () => {
+    render(<ExportDialog />);
+    const radios = screen.getAllByRole('radio');
+
+    // Active format starts as STL (index 1). ArrowRight → STEP
+    radios[1].focus();
+    fireEvent.keyDown(radios[1], { key: 'ArrowRight' });
+    expect(useDesignerStore.getState().exportFileNameConfig.format).toBe('step');
+
+    // Press ArrowRight again → should wrap to 3MF
+    fireEvent.keyDown(radios[2], { key: 'ArrowRight' });
+    expect(useDesignerStore.getState().exportFileNameConfig.format).toBe('3mf');
+
+    // Press ArrowRight again → should select STL
+    fireEvent.keyDown(radios[0], { key: 'ArrowRight' });
+    expect(useDesignerStore.getState().exportFileNameConfig.format).toBe('stl');
+  });
+
+  describe('multi-color defaults', () => {
+    function setupMultiColorOpen({
+      open,
+      multiColor,
+      format,
+      enabled = multiColor,
+    }: {
+      open: boolean;
+      multiColor: boolean;
+      format: 'stl' | 'step' | '3mf';
+      /** Override the toggle independently of whether zone colors diverge. */
+      enabled?: boolean;
+    }) {
+      const single = '#3b82f6';
+      const featureColors = multiColor
+        ? {
+            enabled,
+            body: single,
+            lip: { corners: 1 as const, bands: 1 as const, cells: makeUniformLipCells('#ef4444') },
+            labelTab: '#22c55e',
+            base: single,
+            scoop: single,
+            dividers: single,
+          }
+        : {
+            enabled,
+            body: single,
+            lip: { corners: 1 as const, bands: 1 as const, cells: makeUniformLipCells(single) },
+            labelTab: single,
+            base: single,
+            scoop: single,
+            dividers: single,
+          };
+
+      setupStore({
+        params: {
+          ...DEFAULT_BIN_PARAMS,
+          base: { ...DEFAULT_BIN_PARAMS.base, stackingLip: true },
+          label: { ...DEFAULT_BIN_PARAMS.label, enabled: true },
+          featureColors,
+        },
+        exportFileNameConfig: { ...DEFAULT_EXPORT_FILE_NAME_CONFIG, format },
+        ui: {
+          ...DEFAULT_UI_STATE,
+          exportDialogOpen: open,
+          wireframeMode: false,
+          designListOpen: false,
+          halfGridMode: false,
+        },
+      });
+    }
+
+    it('switches the format to 3MF when opening on a multi-color design saved as STL', () => {
+      // Pre-open state: closed dialog, STL format.
+      setupMultiColorOpen({ open: false, multiColor: true, format: 'stl' });
+      const { rerender } = render(<ExportDialog />);
+
+      // Now open the dialog (mimicking the user clicking the export button).
+      act(() => {
+        setupMultiColorOpen({ open: true, multiColor: true, format: 'stl' });
+      });
+      rerender(<ExportDialog />);
+
+      expect(useDesignerStore.getState().exportFileNameConfig.format).toBe('3mf');
+    });
+
+    it('does not change the format on open when the design is single-color', () => {
+      setupMultiColorOpen({ open: false, multiColor: false, format: 'stl' });
+      const { rerender } = render(<ExportDialog />);
+      act(() => {
+        setupMultiColorOpen({ open: true, multiColor: false, format: 'stl' });
+      });
+      rerender(<ExportDialog />);
+      expect(useDesignerStore.getState().exportFileNameConfig.format).toBe('stl');
+    });
+
+    it('disables STL and STEP radios when the design is multi-color', () => {
+      setupMultiColorOpen({ open: true, multiColor: true, format: '3mf' });
+      render(<ExportDialog />);
+      expect(screen.getByRole('radio', { name: 'STL' })).toHaveAttribute('aria-disabled', 'true');
+      expect(screen.getByRole('radio', { name: 'STEP' })).toHaveAttribute('aria-disabled', 'true');
+      expect(screen.getByRole('radio', { name: '3MF' })).not.toHaveAttribute('aria-disabled');
+    });
+
+    it('disables STL and STEP for a colored compartment with feature colors off', () => {
+      setupStore({
+        params: {
+          ...DEFAULT_BIN_PARAMS,
+          compartments: { ...DEFAULT_BIN_PARAMS.compartments, compartmentColors: ['#ef4444'] },
+        },
+        exportFileNameConfig: { ...DEFAULT_EXPORT_FILE_NAME_CONFIG, format: '3mf' },
+        ui: { ...DEFAULT_UI_STATE, exportDialogOpen: true },
+      });
+      render(<ExportDialog />);
+      expect(screen.getByRole('radio', { name: 'STL' })).toHaveAttribute('aria-disabled', 'true');
+      expect(screen.getByRole('radio', { name: 'STEP' })).toHaveAttribute('aria-disabled', 'true');
+    });
+
+    it('keeps the filament mapping and gives no color warning for a split 3MF', () => {
+      mockSplitState = { ...mockSplitState, needsSplit: true, splitPieceCount: 2 };
+      setupMultiColorOpen({ open: true, multiColor: true, format: '3mf' });
+      render(<ExportDialog />);
+      expect(screen.getByLabelText(/split into pieces/i)).toBeChecked();
+      expect(screen.getByText('Show filament mapping')).toBeInTheDocument();
+      expect(screen.queryByText(/drops color data/i)).not.toBeInTheDocument();
+    });
+
+    it('does not auto-switch when multi-color is disabled on the design with diverged colors', () => {
+      // Critical case: zone colors are diverged (red lip, green labelTab) but
+      // featureColors.enabled is false. The toggle alone must suppress the
+      // multi-color export path; underlying color data is preserved on disable.
+      setupMultiColorOpen({ open: false, multiColor: true, format: 'stl', enabled: false });
+      const { rerender } = render(<ExportDialog />);
+      act(() => {
+        setupMultiColorOpen({ open: true, multiColor: true, format: 'stl', enabled: false });
+      });
+      rerender(<ExportDialog />);
+      expect(useDesignerStore.getState().exportFileNameConfig.format).toBe('stl');
+      expect(screen.getByRole('radio', { name: 'STL' })).not.toHaveAttribute('aria-disabled');
+    });
+  });
+
+  // A mesh imprint is subtracted from the tessellated mesh, so there is no BREP
+  // solid for STEP to carry and `binExporter` throws outright. Offering STEP
+  // anyway turned a known limitation into a failed download and an auto-filed
+  // issue.
+  describe('mesh imprint cutouts', () => {
+    function setupImprintOpen(open: boolean, format: 'stl' | 'step' | '3mf'): void {
+      setupStore({
+        params: {
+          ...DEFAULT_BIN_PARAMS,
+          cutouts: [
+            {
+              id: 'c1',
+              shape: 'mesh',
+              meshId: 'a1',
+              x: 10,
+              y: 10,
+              width: 10,
+              depth: 10,
+              cutDepth: 5,
+              rotation: 0,
+              cornerRadius: 0,
+              label: '',
+              groupId: null,
+            },
+          ],
+          meshAssets: {
+            a1: {
+              name: 'spanner',
+              data: 'x',
+              triangleCount: 12,
+              sizeMm: { x: 10, y: 10, z: 5 },
+              outlines: [],
+            },
+          },
+        },
+        exportFileNameConfig: { ...DEFAULT_EXPORT_FILE_NAME_CONFIG, format },
+        ui: {
+          ...DEFAULT_UI_STATE,
+          exportDialogOpen: open,
+          wireframeMode: false,
+          designListOpen: false,
+          halfGridMode: false,
+        },
+      });
+    }
+
+    it('disables the STEP radio and leaves STL and 3MF alone', () => {
+      setupImprintOpen(true, 'stl');
+      render(<ExportDialog />);
+      expect(screen.getByRole('radio', { name: 'STEP' })).toHaveAttribute('aria-disabled', 'true');
+      expect(screen.getByRole('radio', { name: 'STL' })).not.toHaveAttribute('aria-disabled');
+      expect(screen.getByRole('radio', { name: '3MF' })).not.toHaveAttribute('aria-disabled');
+    });
+
+    it('switches a design saved as STEP over to STL on open', () => {
+      setupImprintOpen(false, 'step');
+      const { rerender } = render(<ExportDialog />);
+      act(() => setupImprintOpen(true, 'step'));
+      rerender(<ExportDialog />);
+      expect(useDesignerStore.getState().exportFileNameConfig.format).toBe('stl');
+    });
+
+    it('leaves STEP selectable when the only mesh cutout is hidden', () => {
+      // `hidden` cutouts are not cut, so the solid is complete and STEP is
+      // genuinely available — the gate has to track what gets subtracted, not
+      // what is merely listed.
+      setupImprintOpen(true, 'step');
+      const params = useDesignerStore.getState().params;
+      expect(params.cutouts).toHaveLength(1);
+      act(() => {
+        useDesignerStore.setState({
+          params: { ...params, cutouts: [{ ...params.cutouts[0], hidden: true }] },
+        });
+      });
+      render(<ExportDialog />);
+      expect(screen.getByRole('radio', { name: 'STEP' })).not.toHaveAttribute('aria-disabled');
+    });
+  });
+
+  describe('oversized bin under STEP (#3501)', () => {
+    beforeEach(() => {
+      mockSplitState = { ...mockSplitState, needsSplit: true, splitPieceCount: 4 };
+      mockDownloadSplit.mockResolvedValue(true);
+      setupStore({
+        exportFileNameConfig: { ...DEFAULT_EXPORT_FILE_NAME_CONFIG, format: 'step' },
+      });
+    });
+
+    it('offers the split checkbox, same as STL', () => {
+      render(<ExportDialog />);
+      expect(screen.getByLabelText(/split into pieces/i)).toBeInTheDocument();
+      expect(screen.getByText(/exceeds your print bed/i)).toBeInTheDocument();
+    });
+
+    it('routes the download through downloadSplit, not downloadBin', async () => {
+      render(<ExportDialog />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /download split step/i }));
+      });
+      expect(mockDownloadSplit).toHaveBeenCalledWith(
+        'step',
+        expect.objectContaining({ format: 'step' }),
+        expect.anything()
+      );
+      expect(mockDownloadBin).not.toHaveBeenCalled();
+    });
+
+    it('names the download a ZIP — a split STEP is many files', () => {
+      render(<ExportDialog />);
+      expect(screen.getByText(/\.zip$/)).toBeInTheDocument();
+    });
+  });
+
+  describe('bin that fits the bed only lying diagonally', () => {
+    beforeEach(() => {
+      mockSplitState = { ...mockSplitState, fitsDiagonally: true, splitPieceCount: 2 };
+      mockDownloadBin.mockResolvedValue(true);
+      mockDownloadSplit.mockResolvedValue(true);
+      setupStore({
+        exportFileNameConfig: { ...DEFAULT_EXPORT_FILE_NAME_CONFIG, format: 'stl' },
+      });
+    });
+
+    it('says so and leaves the split unticked', () => {
+      render(<ExportDialog />);
+      expect(screen.getByText(/only when laid diagonally/i)).toBeInTheDocument();
+      expect(screen.queryByText(/exceeds your print bed/i)).not.toBeInTheDocument();
+      expect(screen.getByLabelText(/split into pieces/i)).not.toBeChecked();
+    });
+
+    it('exports the bin whole by default', async () => {
+      render(<ExportDialog />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /^download stl$/i }));
+      });
+      expect(mockDownloadBin).toHaveBeenCalled();
+      expect(mockDownloadSplit).not.toHaveBeenCalled();
+    });
+
+    it('splits once the box is ticked', async () => {
+      render(<ExportDialog />);
+      fireEvent.click(screen.getByLabelText(/split into pieces/i));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /download split stl/i }));
+      });
+      expect(mockDownloadSplit).toHaveBeenCalled();
+      expect(mockDownloadBin).not.toHaveBeenCalled();
+    });
+
+    it('opens with pieces when the window opened with them, and the box still decides', async () => {
+      useDesignerStore.getState().setExportDialogOpen(true, true);
+      render(<ExportDialog />);
+      expect(screen.getByLabelText(/split into pieces/i)).toBeChecked();
+
+      fireEvent.click(screen.getByLabelText(/split into pieces/i));
+      expect(screen.getByLabelText(/split into pieces/i)).not.toBeChecked();
+      expect(useDesignerStore.getState().ui.exportSplit).toBeNull();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /^download stl$/i }));
+      });
+      expect(mockDownloadBin).toHaveBeenCalled();
+      expect(mockDownloadSplit).not.toHaveBeenCalled();
+    });
+
+    it("keeps the maker's own tick after the window closes", () => {
+      const { unmount } = render(<ExportDialog />);
+      fireEvent.click(screen.getByLabelText(/split into pieces/i));
+      expect(useDesignerStore.getState().ui.exportSplitChoice).toBe(true);
+      useDesignerStore.getState().setExportDialogOpen(false);
+      unmount();
+      useDesignerStore.getState().setExportDialogOpen(true);
+      render(<ExportDialog />);
+      expect(screen.getByLabelText(/split into pieces/i)).toBeChecked();
+    });
+
+    it('forgets the opening choice when the window closes', () => {
+      useDesignerStore.getState().setExportDialogOpen(true, true);
+      useDesignerStore.getState().setExportDialogOpen(false);
+      expect(useDesignerStore.getState().ui.exportSplit).toBeNull();
+      useDesignerStore.getState().setExportDialogOpen(true);
+      render(<ExportDialog />);
+      expect(screen.getByLabelText(/split into pieces/i)).not.toBeChecked();
+    });
+  });
+
+  describe('a design that turns splitting off', () => {
+    beforeEach(() => {
+      mockDownloadBin.mockResolvedValue(true);
+      mockDownloadSplit.mockResolvedValue(true);
+      setupStore({
+        params: { ...DEFAULT_BIN_PARAMS, width: 8, depth: 3, splitToFitBed: false },
+        exportFileNameConfig: { ...DEFAULT_EXPORT_FILE_NAME_CONFIG, format: 'stl' },
+      });
+    });
+
+    it('says the bin is larger than the bed and offers no split', () => {
+      mockSplitState = { ...mockSplitState, keptWhole: true };
+      render(<ExportDialog />);
+      expect(
+        screen.getByText('Larger than your 256 × 256 mm print bed. It exports in one piece.')
+      ).toBeInTheDocument();
+      expect(screen.queryByLabelText(/split into pieces/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/exceeds your print bed/i)).not.toBeInTheDocument();
+    });
+
+    it('exports the bin in one piece', async () => {
+      mockSplitState = { ...mockSplitState, keptWhole: true };
+      render(<ExportDialog />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /^download stl$/i }));
+      });
+      expect(mockDownloadBin).toHaveBeenCalled();
+      expect(mockDownloadSplit).not.toHaveBeenCalled();
+    });
+
+    it('reminds about turning a bin that fits diagonally, with no split to offer', () => {
+      mockSplitState = { ...mockSplitState, fitsDiagonally: true, splitPieceCount: 2 };
+      render(<ExportDialog />);
+      expect(screen.getByText(/laid diagonally\. Turn it in your slicer/i)).toBeInTheDocument();
+      expect(screen.queryByLabelText(/split into pieces/i)).not.toBeInTheDocument();
+    });
+  });
+
+  it('reminds about turning a slanted bin, with no split to offer', () => {
+    setupStore({
+      params: {
+        ...DEFAULT_BIN_PARAMS,
+        width: 1.5,
+        depth: 6,
+        height: 4,
+        slant: { angleDeg: 30, side: 'back' },
+      },
+    });
+    render(<ExportDialog />);
+    expect(screen.getByText(/laid diagonally\. Turn it in your slicer/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/split into pieces/i)).not.toBeInTheDocument();
+  });
+
+  describe('hinge hardware', () => {
+    it('quotes the pin the design needs, cut to length', () => {
+      // The pin is hardware the user supplies, so it is a part of this design
+      // and not a footnote — and it is the one number nobody can measure off
+      // the model. Someone exporting at 11pm should not have to go and find it.
+      setupStore({
+        params: {
+          ...DEFAULT_BIN_PARAMS,
+          width: 3,
+          depth: 2,
+          lid: {
+            ...DEFAULT_BIN_PARAMS.lid,
+            enabled: true,
+            attachment: 'hinge',
+            hinge: { ...DEFAULT_LID_HINGE_CONFIG },
+          },
+        },
+      });
+      render(<ExportDialog />);
+      expect(screen.getByText(/filament offcut, cut to/)).toBeInTheDocument();
+    });
+
+    it('says nothing about pins for a lid that is not hinged', () => {
+      setupStore();
+      render(<ExportDialog />);
+      expect(screen.queryByText(/filament offcut/)).not.toBeInTheDocument();
+    });
+  });
+
+  describe('publish nudge', () => {
+    beforeEach(() => {
+      localStorage.clear();
+      mockShouldPromptSupport = false;
+      mockDownloadBin.mockResolvedValue(true);
+      mockLoadDesign.mockResolvedValue(ok({ publishedId: undefined }));
+      useDesignerStore.setState({ currentDesignId: 'design-1' });
+    });
+
+    async function download() {
+      const view = render(<ExportDialog />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /download stl/i }));
+      });
+      return view;
+    }
+
+    it('offers to publish after a successful export', async () => {
+      await download();
+      expect(mockAddToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'Nice bin. Share it with the community?',
+          action: expect.objectContaining({ label: 'Publish it' }),
+        })
+      );
+    });
+
+    it('opens the publish dialog from the toast action', async () => {
+      await download();
+      const nudge = mockAddToast.mock.calls
+        .map(([toast]) => toast)
+        .find((toast) => toast.action !== undefined);
+      nudge.action.onClick();
+      expect(mockOpenPublish).toHaveBeenCalledTimes(1);
+    });
+
+    it('offers once, ever', async () => {
+      const first = await download();
+      mockAddToast.mockClear();
+      first.unmount();
+
+      // The export closed the dialog; a second export reopens it.
+      setupStore({ currentDesignId: 'design-1' });
+      await download();
+      expect(mockAddToast).not.toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'Nice bin. Share it with the community?' })
+      );
+    });
+
+    it('stays quiet for a design that is already published', async () => {
+      mockLoadDesign.mockResolvedValue(ok({ publishedId: 'Pub123456789' }));
+      await download();
+      expect(mockAddToast).not.toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'Nice bin. Share it with the community?' })
+      );
+    });
+
+    it('yields to the support prompt rather than stacking two asks', async () => {
+      mockShouldPromptSupport = true;
+      await download();
+      expect(mockAddToast).not.toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'Nice bin. Share it with the community?' })
+      );
+    });
+
+    it('offers nothing more when the support view is closed', async () => {
+      mockShouldPromptSupport = true;
+      await download();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }));
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(mockAddToast).not.toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'Nice bin. Share it with the community?' })
+      );
+    });
+  });
+});
+
+describe('ExportDialog — export_opened', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupStore({ ui: { ...DEFAULT_UI_STATE, exportDialogOpen: false } });
+  });
+
+  function setOpen(open: boolean): void {
+    act(() => {
+      useDesignerStore.setState((s) => ({ ui: { ...s.ui, exportDialogOpen: open } }));
+    });
+  }
+
+  it('records export_opened each time the dialog opens', () => {
+    render(<ExportDialog />);
+    expect(mockTrackExportOpened).not.toHaveBeenCalled();
+
+    setOpen(true);
+    expect(mockTrackExportOpened.mock.calls).toEqual([['designer']]);
+
+    setOpen(false);
+    setOpen(true);
+    expect(mockTrackExportOpened.mock.calls).toEqual([['designer'], ['designer']]);
+  });
+
+  it('records export_opened when it mounts already open', () => {
+    setOpen(true);
+    const { rerender } = render(<ExportDialog />);
+    rerender(<ExportDialog />);
+
+    expect(mockTrackExportOpened.mock.calls).toEqual([['designer']]);
+  });
+});
+
+describe('ExportDialog — design JSON', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockSplitState = {
+      needsSplit: false,
+      fitsDiagonally: false,
+      keptWhole: false,
+      splitPieceCount: 1,
+    };
+    setupStore();
+  });
+
+  it('offers the design JSON alongside the 3D formats', async () => {
+    const { downloadDesignAsFile } = await import('@/features/bin-designer/utils/designJson');
+    render(<ExportDialog />);
+    const link = screen.getByRole('button', { name: 'Download design JSON' });
+    fireEvent.click(link);
+    expect(downloadDesignAsFile).toHaveBeenCalledTimes(1);
+    // Still open: the source file is usually taken alongside a 3D export.
+    expect(screen.getByText('Export')).toBeInTheDocument();
+  });
+});

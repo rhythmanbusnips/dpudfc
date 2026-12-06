@@ -1,0 +1,153 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { renderHook, waitFor } from '@testing-library/react';
+import { SHARED_PREVIEW_ID, STAGING_ID } from '@/core/constants';
+import { useLayoutStore } from '@/core/store';
+import { useSelectionStore } from '@/core/store/selection';
+import { binId, layoutId } from '@/core/types';
+import { createTestBin, createTestLayout, resetAllStores } from '@/test/testUtils';
+import type { PreparedCall } from '@/agent/client/session';
+import { useProposedBins } from '@/features/grid-editor/store/proposedBins';
+import { loadDesignRenamer } from '@/features/ask-ai/adapter';
+import { designRenamer } from './designRename';
+import { useAskAiAdapter } from './index';
+
+beforeEach(() => resetAllStores());
+
+describe('the layout situation', () => {
+  it('names an empty layout, bins in the stash, and a layout that has no checks', () => {
+    const { situation } = renderHook(() => useAskAiAdapter('layout')).result.current;
+    const heard = vi.fn();
+    const stop = situation?.subscribe(heard);
+    const show = (bins: ReturnType<typeof createTestBin>[], id = layoutId('desk')): void =>
+      useLayoutStore.setState({ activeLayoutId: id, layout: createTestLayout({ bins }) });
+    show([]);
+    expect(heard).toHaveBeenCalled();
+    expect(situation?.get()).toBe('empty');
+    show([createTestBin()]);
+    expect(situation?.get()).toBe('default');
+    show([createTestBin(), createTestBin({ id: binId('b'), layerId: STAGING_ID })]);
+    expect(situation?.get()).toBe('stash');
+    show([createTestBin()], SHARED_PREVIEW_ID);
+    expect(situation?.get()).toBe('other');
+    stop?.();
+    heard.mockClear();
+    show([]);
+    expect(heard).not.toHaveBeenCalled();
+  });
+});
+
+describe('useAskAiAdapter', () => {
+  it('gives the layout and baseplate adapters at once, and loads the designer one', async () => {
+    const { result, rerender } = renderHook(({ mode }) => useAskAiAdapter(mode), {
+      initialProps: { mode: 'layout' as 'layout' | 'designer' | 'baseplate' },
+    });
+    expect(result.current?.place()).toBe('app/layout');
+    useSelectionStore.setState({ selectedBinIds: [binId('a')] });
+    expect(result.current?.place()).toBe('app/layout/bin');
+    rerender({ mode: 'baseplate' });
+    expect(result.current?.place()).toBe('app/baseplate');
+    expect(result.current?.openDesign()).toBeNull();
+    rerender({ mode: 'designer' });
+    // The designer's store loads with its adapter, which takes a while in a full run.
+    await result.current.ready?.();
+    await waitFor(() => expect(result.current.place()).toMatch(/^app\/designer\//), {
+      timeout: 15_000,
+    });
+  });
+});
+
+describe('the layout preview', () => {
+  const addBin: PreparedCall = {
+    id: 'toolu_add',
+    kind: 'change',
+    title: 'Add a bin',
+    preview: null,
+    data: {
+      input: {
+        summary: 'Add a bin',
+        ops: [{ op: 'addBin', layer: { id: 'layer1' }, x: 0, y: 0, width: 1, depth: 1, height: 3 }],
+      },
+      layoutId: 'desk',
+    },
+    unavailable: false,
+  };
+  const shown = (): unknown => useProposedBins.getState().proposal;
+
+  it('loads on the first preview, shows the set on the grid, and clears it', async () => {
+    useLayoutStore.setState({ activeLayoutId: layoutId('desk'), layout: createTestLayout() });
+    const adapter = renderHook(() => useAskAiAdapter('layout')).result.current;
+    adapter.clearPreview?.();
+    adapter.preview?.(addBin);
+    await waitFor(() => expect(shown()).not.toBeNull(), { timeout: 15_000 });
+    adapter.clearPreview?.();
+    await waitFor(() => expect(shown()).toBeNull());
+  });
+
+  it('ends a shown preview inside the call, so the write of Apply finds no ghost to run again', async () => {
+    useLayoutStore.setState({ activeLayoutId: layoutId('desk'), layout: createTestLayout() });
+    const adapter = renderHook(() => useAskAiAdapter('layout')).result.current;
+    adapter.preview?.(addBin);
+    await waitFor(() => expect(shown()).not.toBeNull(), { timeout: 15_000 });
+
+    adapter.clearPreview?.();
+    expect(shown()).toBeNull();
+    const layout = useLayoutStore.getState().layout;
+    useLayoutStore.setState({ layout: { ...layout, bins: [...layout.bins] } });
+    expect(shown()).toBeNull();
+
+    adapter.preview?.(addBin);
+    expect(shown()).not.toBeNull();
+    adapter.clearPreview?.();
+    expect(shown()).toBeNull();
+  });
+
+  it('runs a preview and its clear in the order called', async () => {
+    useLayoutStore.setState({ activeLayoutId: layoutId('desk'), layout: createTestLayout() });
+    const adapter = renderHook(() => useAskAiAdapter('layout')).result.current;
+    adapter.preview?.(addBin);
+    adapter.clearPreview?.();
+    adapter.preview?.(addBin);
+    adapter.clearPreview?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    expect(shown()).toBeNull();
+    adapter.clearPreview?.();
+    adapter.preview?.(addBin);
+    await waitFor(() => expect(shown()).not.toBeNull(), { timeout: 15_000 });
+    adapter.clearPreview?.();
+    await waitFor(() => expect(shown()).toBeNull());
+  });
+});
+
+describe('the design renamer', () => {
+  it('loads the app rename of a saved design on first use', async () => {
+    const renamer = await loadDesignRenamer();
+    expect(renamer).toBe(designRenamer);
+  });
+});
+
+describe('the layout editor hint', () => {
+  it('gives no hint before the checks load, then the warnings that the layout shows', async () => {
+    // A fresh adapter module, so no earlier test has loaded its checks.
+    vi.resetModules();
+    const { adapterOf } = await import('./index');
+    const { useLayoutStore: store } = await import('@/core/store');
+    const stashed = createTestBin({ label: 'Case', layerId: STAGING_ID });
+    store.setState({
+      activeLayoutId: layoutId('desk'),
+      layout: createTestLayout({ bins: [stashed] }),
+    });
+    const layout = adapterOf('layout');
+    expect(layout.onScreen?.()).toBeUndefined();
+    expect(layout.layoutScreen?.()).toBeNull();
+
+    await layout.ready?.();
+    expect(layout.onScreen?.()).toBe('warnings');
+    expect(layout.layoutScreen?.()).toEqual({
+      findings: [expect.objectContaining({ code: 'binsInStash', names: ['Case'] })],
+    });
+    store.setState({ layout: createTestLayout({ bins: [] }) });
+    expect(layout.onScreen?.()).toBeUndefined();
+    expect(layout.layoutScreen?.()).toEqual({ findings: [] });
+  });
+});

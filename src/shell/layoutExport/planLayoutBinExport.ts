@@ -1,0 +1,484 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+/**
+ * Pure planning step for the bin half of a whole-layout export.
+ *
+ * Given the layout's bins and the resolved (loaded) linked designs, it decides
+ * which designs are exportable, dedupes their file names, computes per-design
+ * quantities + estimates, and buckets everything that gets skipped. Kept pure
+ * (no bridge, no IndexedDB) so the orchestration hook stays a thin shell.
+ */
+
+import type { Bin, DesignId } from '@/core/types';
+import type { SavedDesign } from '@/features/bin-designer/types/savedDesign';
+import type { BinParams } from '@/shared/types/bin';
+// Deep imports (not the barrel): the bin-designer barrel is eagerly loaded by App,
+// and this code only runs inside the lazy layout-export chunk.
+import { binCompanions } from '@/features/bin-designer/utils/binParts';
+import { generateFileName, placedFileName } from '@/features/bin-designer/utils/fileNaming';
+import {
+  placedBuildProblem,
+  type PlacedBuildProblem,
+} from '@/features/bin-designer/utils/validation';
+import { binSplitCuts } from '@/shared/utils/splitFootCells';
+import type { SplitMode } from '@/shared/utils/splitPositions';
+import { binBedFit, type BinBedFit } from '@/shared/utils/binSplitFit';
+import { splitHasConnectors } from '@/shared/generation/splitUtils';
+import type { ExportFileFormat, ExportFileNameConfig } from '@/shared/types/bin';
+import type { MeshAssetEntry } from '@/shared/generation/meshAsset';
+import { hasMeshImprints } from '@/shared/generation/meshAsset';
+import { importedMeshDescriptor } from '@/shared/items/importedMesh/descriptor';
+import { assemblyDescriptor } from '@/shared/items/assembly/descriptor';
+import type { GridfinityItem, ImportedMeshStructure, ItemEnvelope } from '@/shared/types/item';
+import type { AssemblyStructure } from '@/shared/types/assembly';
+import { assemblyHeightUnits } from '@/shared/types/assemblyPlacement';
+import { GRIDFINITY_SPEC } from '@/shared/printSettings/gridfinityGeometry';
+import type { PrintSettings } from '@/shared/printSettings';
+import {
+  estimateMeshFilament,
+  estimateStandardBinFilament,
+} from '@/shared/printSettings/standardBinVolume';
+import { dedupeFileNames } from './dedupeFileNames';
+import type { ManifestBinEntry, ManifestSkipped } from './buildLayoutManifest';
+import { placedBinExport } from '@/shared/utils/placedBinExport';
+import type { PlaceFit, PlacementLayout } from '@/shared/utils/placedBinExport';
+
+/** A linked design id resolved against storage; `design` is null when it failed to load. */
+export interface LoadedDesign {
+  readonly id: DesignId;
+  readonly design: SavedDesign | null;
+}
+
+/** Cut planes for a bin too large to print in one piece. */
+export interface LayoutSplitPlan {
+  readonly cutPlanesX: number[];
+  readonly cutPlanesY: number[];
+  readonly totalPieceCount: number;
+  /** The bed the bin is split for, so a removable divider is cut to fit too. */
+  readonly printBed: PrintBedSize;
+}
+
+export interface LayoutExportable {
+  readonly params: BinParams;
+  /** ZIP path for the design's main body, e.g. `bins/box_1x1x6.stl`. */
+  readonly path: string;
+  /**
+   * Companion parts the design ships (`lid`, `dividers`). When non-empty the
+   * design is exported via the combined flow so those parts are included.
+   */
+  readonly companions: readonly string[];
+  /**
+   * Set when the bin exceeds the print bed and has to ship as several pieces
+   *. Null for a bin that fits, and always null under STEP — that format
+   * carries exact BREP for downstream CAD, which the split path can't produce
+   * (the bin designer refuses split STEP for the same reason).
+   */
+  readonly split: LayoutSplitPlan | null;
+}
+
+/** An imported-mesh design to export: the stored asset IS the geometry —
+ *  decoded and re-serialized on the main thread, no worker round-trip. */
+export interface LayoutMeshExportable {
+  readonly asset: MeshAssetEntry;
+  /** ZIP path, e.g. `bins/widget_bin.stl`. */
+  readonly path: string;
+  readonly quantity: number;
+  readonly designName: string;
+}
+
+/** A Workshop assembly to export: generated in the worker via the item
+ *  export path (envelope + structure), one file per design. */
+export interface LayoutItemExportable {
+  readonly item: GridfinityItem;
+  /** ZIP path in the chosen format, e.g. `bins/workshop_2x2.stl` or `.step`. */
+  readonly path: string;
+  readonly quantity: number;
+  readonly designName: string;
+}
+
+/** The layout's print bed, used to decide which bins have to be split. */
+export interface PrintBedSize {
+  readonly widthMm: number;
+  readonly depthMm: number;
+}
+
+export interface LayoutBinExportPlan {
+  readonly exportable: readonly LayoutExportable[];
+  readonly meshExportable: readonly LayoutMeshExportable[];
+  readonly itemExportable: readonly LayoutItemExportable[];
+  readonly manifestBins: ManifestBinEntry[];
+  readonly skipped: ManifestSkipped;
+  readonly unbuildableBins: ReadonlySet<Bin>;
+  readonly totals: { readonly filamentGrams: number; readonly printTimeMinutes: number };
+}
+
+/**
+ * Cut planes for `params` against the layout's print bed, or null when the bin
+ * prints whole. Mirrors the bin designer's `downloadSplit` so a bin exported
+ * from the layout ZIP arrives in the same pieces it would from the designer.
+ *
+ * `fit` is `binBedFit` against that bed, shared with the designer: it charges
+ * the bin's overhang, which layout bins routinely carry (`resolveBinOverhang`
+ * grows them into the drawer margin), and reads the design's split switch.
+ */
+function binSplitPlan(
+  params: BinParams,
+  fit: BinBedFit,
+  printBed: PrintBedSize,
+  appSplitMode: SplitMode
+): LayoutSplitPlan | null {
+  const maxGrid = fit.chunk;
+  if (params.width <= maxGrid.width && params.depth <= maxGrid.depth) return null;
+  return { ...binSplitCuts(params, maxGrid, appSplitMode), printBed };
+}
+
+/** The companions a split export still writes at full size: it cuts every other one. */
+function wholeCompanions(companions: readonly string[]): string[] {
+  return companions.filter((c) => c === 'feet');
+}
+
+interface BinExportGroup {
+  readonly design: SavedDesign;
+  readonly params: BinParams;
+  readonly placeFits: readonly PlaceFit[];
+  /** The layout label printed in the design's blank caption; null when it prints its own. */
+  readonly caption: string | null;
+  quantity: number;
+  /**
+   * Every grid position this group's mesh is placed at. A group is keyed by
+   * (design, resolved overhang), so identical extended bins share one file and
+   * one file legitimately serves several positions. Sorted so the first entry is
+   * a deterministic naming anchor regardless of bin iteration order.
+   */
+  positions: { x: number; y: number }[];
+}
+
+export interface LayoutBinExportInput {
+  readonly bins: Bin[];
+  readonly loaded: readonly LoadedDesign[];
+  readonly format: ExportFileFormat;
+  readonly fileNameConfig: ExportFileNameConfig;
+  readonly printSettings: PrintSettings;
+  readonly layout: PlacementLayout;
+  /** Decides which bins have to ship as several pieces. */
+  readonly printBed: PrintBedSize;
+  /** How a bin is cut when its design does not choose (`UserSettings.splitMode`). Absent = equal. */
+  readonly appSplitMode?: SplitMode;
+}
+
+export function planLayoutBinExport(input: LayoutBinExportInput): LayoutBinExportPlan {
+  const { bins, loaded, format, fileNameConfig, printSettings, layout, printBed } = input;
+  const unlinkedBins = bins.filter((b) => b.linkedDesignId === undefined).length;
+
+  // Design-level skip tally + lookups of usable designs. Imported-mesh
+  // designs export their stored asset directly; other paramsless kinds
+  // (tool racks) stay in the skipped bucket.
+  let nonBinDesigns = 0;
+  let missingDesigns = 0;
+  const designById = new Map<DesignId, SavedDesign>();
+  const meshDesignById = new Map<
+    DesignId,
+    { design: SavedDesign; envelope: ItemEnvelope; structure: ImportedMeshStructure }
+  >();
+  const assemblyDesignById = new Map<
+    DesignId,
+    { design: SavedDesign; envelope: ItemEnvelope; structure: AssemblyStructure }
+  >();
+  for (const { id, design } of loaded) {
+    if (!design) {
+      missingDesigns++;
+      continue;
+    }
+    if (!design.params) {
+      if (design.structure?.kind === 'importedMesh' && design.envelope) {
+        meshDesignById.set(id, {
+          design,
+          envelope: design.envelope,
+          structure: design.structure,
+        });
+      } else if (design.structure?.kind === 'assembly' && design.envelope) {
+        assemblyDesignById.set(id, {
+          design,
+          envelope: design.envelope,
+          structure: design.structure,
+        });
+      } else {
+        nonBinDesigns++;
+      }
+      continue;
+    }
+    designById.set(id, design);
+  }
+
+  // Group linked bins by (design, resolved overhang, placed slant, placed
+  // caption). A bin that carries an explicit overhang or extends into the
+  // drawer margin forms its own group; identical bins (extended or not) still
+  // share one mesh. The overhang REPLACES the design's own overhang for that
+  // instance.
+  const groups = new Map<string, BinExportGroup>();
+  const usable: BinExportGroup[] = [];
+  // Designs a STEP export cannot represent because their pocket is carved out
+  // of the tessellated mesh, not the solid. Skipped like imported meshes rather
+  // than exported wrong — and,, rather than thrown on, which took
+  // the entire ZIP down over one bin.
+  const imprintStepSkipped = new Set<DesignId>();
+  const unbuildable = new Map<string, { id: DesignId; problem: PlacedBuildProblem; bins: Bin[] }>();
+  for (const b of bins) {
+    if (b.linkedDesignId === undefined) continue;
+    // The rest half of a knife-block pair is not its own part: the block's
+    // combined export already emits the 'knife-rest' companion piece, so
+    // planning the rest bin too would ship the whole design twice.
+    if (b.pairRole === 'rest') continue;
+    const design = designById.get(b.linkedDesignId);
+    if (!design?.params) continue; // missing/non-bin already tallied above
+    if (format === 'step' && hasMeshImprints(design.params)) {
+      imprintStepSkipped.add(b.linkedDesignId);
+      continue;
+    }
+    const { params, caption, placeFits, key } = placedBinExport(b, design.params, layout);
+    const problem = placedBuildProblem(params);
+    if (problem !== null) {
+      const id = b.linkedDesignId;
+      const skipped = unbuildable.get(`${problem}:${id}`);
+      if (skipped) skipped.bins.push(b);
+      else unbuildable.set(`${problem}:${id}`, { id, problem, bins: [b] });
+      continue;
+    }
+    const existing = groups.get(key);
+    if (existing) {
+      existing.quantity++;
+      existing.positions.push({ x: b.x, y: b.y });
+      continue;
+    }
+    const group: BinExportGroup = {
+      design,
+      params,
+      placeFits,
+      caption,
+      quantity: 1,
+      positions: [{ x: b.x, y: b.y }],
+    };
+    groups.set(key, group);
+    usable.push(group);
+  }
+
+  // Sort so the naming anchor (and the manifest listing) don't depend on the
+  // order bins happen to appear in the layout.
+  for (const g of groups.values()) {
+    g.positions.sort((a, b) => a.x - b.x || a.y - b.y);
+  }
+
+  // Group linked bins on imported-mesh designs by design id (no overhang or
+  // margin variants — a stored mesh is not extendable). STEP cannot carry a
+  // mesh (no BREP solid), so under STEP these become a skip tally instead.
+  interface MeshExportGroup {
+    readonly design: SavedDesign;
+    readonly envelope: ItemEnvelope;
+    readonly structure: ImportedMeshStructure;
+    quantity: number;
+  }
+  const meshGroups = new Map<DesignId, MeshExportGroup>();
+  for (const b of bins) {
+    if (b.linkedDesignId === undefined) continue;
+    const mesh = meshDesignById.get(b.linkedDesignId);
+    if (!mesh) continue;
+    const existing = meshGroups.get(b.linkedDesignId);
+    if (existing) {
+      existing.quantity++;
+    } else {
+      meshGroups.set(b.linkedDesignId, { ...mesh, quantity: 1 });
+    }
+  }
+  const meshUsable = format === 'step' ? [] : [...meshGroups.values()];
+  const meshDesignsStepSkipped = format === 'step' ? meshGroups.size : 0;
+
+  // Group linked bins on assembly designs by design id. Unlike meshes these
+  // export fine under STEP — the worker item path carries exact BREP.
+  interface AssemblyExportGroup {
+    readonly design: SavedDesign;
+    readonly envelope: ItemEnvelope;
+    readonly structure: AssemblyStructure;
+    quantity: number;
+  }
+  const assemblyGroups = new Map<DesignId, AssemblyExportGroup>();
+  for (const b of bins) {
+    if (b.linkedDesignId === undefined) continue;
+    const assembly = assemblyDesignById.get(b.linkedDesignId);
+    if (!assembly) continue;
+    const existing = assemblyGroups.get(b.linkedDesignId);
+    if (existing) {
+      existing.quantity++;
+    } else {
+      assemblyGroups.set(b.linkedDesignId, { ...assembly, quantity: 1 });
+    }
+  }
+  const assemblyUsable = [...assemblyGroups.values()];
+
+  // One dedupe pass across bin AND mesh names so an imported design can't
+  // silently collide with a parametric design of the same stem.
+  const fileNames = dedupeFileNames([
+    ...usable.map((u) => {
+      const generated = generateFileName(
+        u.params,
+        format,
+        u.design.exportFileNameConfig ?? fileNameConfig,
+        u.design.name
+      );
+      return placedFileName(generated, u, u.positions[0]);
+    }),
+    ...meshUsable.map(
+      (m) => `${importedMeshDescriptor.exportFileName(m.envelope, m.structure)}.${format}`
+    ),
+    ...assemblyUsable.map(
+      (a) => `${assemblyDescriptor.exportFileName(a.envelope, a.structure)}.${format}`
+    ),
+  ]);
+  const meshFileNames = fileNames.slice(usable.length, usable.length + meshUsable.length);
+  const itemFileNames = fileNames.slice(usable.length + meshUsable.length);
+
+  const paths = fileNames.slice(0, usable.length).map((name) => `bins/${name}`);
+  const meshPaths = meshFileNames.map((name) => `bins/${name}`);
+  const itemPaths = itemFileNames.map((name) => `bins/${name}`);
+  const companions = usable.map((u) => binCompanions(u.params));
+  const bedFits = usable.map((u) => binBedFit(u.params, printBed.widthMm, printBed.depthMm));
+  const exportable = usable.map((u, i) => ({
+    params: u.params,
+    path: paths[i],
+    companions: companions[i],
+    split: binSplitPlan(u.params, bedFits[i], printBed, input.appSplitMode ?? 'equal'),
+  }));
+
+  let totalGrams = 0;
+  let totalMinutes = 0;
+  const manifestBins: ManifestBinEntry[] = usable.map((u, i) => {
+    const est = estimateStandardBinFilament(
+      u.params.width,
+      u.params.depth,
+      u.params.height,
+      printSettings,
+      u.params.gridUnitMm,
+      u.params.heightUnitMm,
+      u.params.gridUnitMmY,
+      u.params.base.lowProfile === true
+    );
+    totalGrams += est.gramsFilament * u.quantity;
+    totalMinutes += est.printTimeMinutes * u.quantity;
+    const split = exportable[i].split;
+    return {
+      path: paths[i],
+      designName: u.design.name,
+      widthUnits: u.params.width,
+      depthUnits: u.params.depth,
+      heightUnits: u.params.height,
+      quantity: u.quantity,
+      filamentGrams: est.gramsFilament,
+      printTimeMinutes: est.printTimeMinutes,
+      companions: companions[i],
+      ...(split
+        ? {
+            splitPieces: split.totalPieceCount,
+            splitConnectors: splitHasConnectors(u.params),
+            ...(wholeCompanions(companions[i]).length > 0
+              ? { oversizedCompanions: wholeCompanions(companions[i]) }
+              : {}),
+          }
+        : {}),
+      ...(bedFits[i].keptWhole ? { keptWhole: true } : {}),
+      ...(u.placeFits.length > 0 ? { atPositions: u.positions, placeFits: u.placeFits } : {}),
+    };
+  });
+
+  const meshExportable: LayoutMeshExportable[] = meshUsable.map((m, i) => ({
+    asset: m.structure.asset,
+    path: meshPaths[i],
+    quantity: m.quantity,
+    designName: m.design.name,
+  }));
+
+  for (let i = 0; i < meshUsable.length; i++) {
+    const m = meshUsable[i];
+    // Measured solid volume beats the standard-bin wall model when present
+    // (pre-volume imports fall back to the analytical estimate).
+    const est = m.structure.volumeMm3
+      ? estimateMeshFilament(m.structure.volumeMm3, printSettings)
+      : estimateStandardBinFilament(
+          m.envelope.width,
+          m.envelope.depth,
+          m.structure.heightUnits,
+          printSettings,
+          m.envelope.gridUnitMm,
+          m.envelope.heightUnitMm
+        );
+    totalGrams += est.gramsFilament * m.quantity;
+    totalMinutes += est.printTimeMinutes * m.quantity;
+    manifestBins.push({
+      path: meshPaths[i],
+      designName: m.design.name,
+      widthUnits: m.envelope.width,
+      depthUnits: m.envelope.depth,
+      heightUnits: m.structure.heightUnits,
+      quantity: m.quantity,
+      filamentGrams: est.gramsFilament,
+      printTimeMinutes: est.printTimeMinutes,
+    });
+  }
+
+  const itemExportable: LayoutItemExportable[] = assemblyUsable.map((a, i) => ({
+    item: { envelope: a.envelope, structure: a.structure },
+    path: itemPaths[i],
+    quantity: a.quantity,
+    designName: a.design.name,
+  }));
+
+  for (let i = 0; i < assemblyUsable.length; i++) {
+    const a = assemblyUsable[i];
+    const heightUnits = assemblyHeightUnits(
+      a.structure,
+      a.envelope.heightUnitMm,
+      GRIDFINITY_SPEC.SOCKET_HEIGHT + a.structure.base.floorThickness,
+      { w: a.envelope.width * a.envelope.gridUnitMm, d: a.envelope.depth * a.envelope.gridUnitMm }
+    );
+    // The wall-model estimate over-reads an open holder, but it is the same
+    // fallback pre-volume meshes use, and the manifest labels it an estimate.
+    const est = estimateStandardBinFilament(
+      a.envelope.width,
+      a.envelope.depth,
+      heightUnits,
+      printSettings,
+      a.envelope.gridUnitMm,
+      a.envelope.heightUnitMm
+    );
+    totalGrams += est.gramsFilament * a.quantity;
+    totalMinutes += est.printTimeMinutes * a.quantity;
+    manifestBins.push({
+      path: itemPaths[i],
+      designName: a.design.name,
+      widthUnits: a.envelope.width,
+      depthUnits: a.envelope.depth,
+      heightUnits,
+      quantity: a.quantity,
+      filamentGrams: est.gramsFilament,
+      printTimeMinutes: est.printTimeMinutes,
+    });
+  }
+
+  return {
+    exportable,
+    meshExportable,
+    itemExportable,
+    manifestBins,
+    skipped: {
+      unlinkedBins,
+      nonBinDesigns,
+      missingDesigns,
+      unbuildable: [...unbuildable.values()].map(({ id, problem, bins: skipped }) => ({
+        designName: designById.get(id)?.name ?? '',
+        problem,
+        positions: skipped.map(({ x, y }) => ({ x, y })),
+      })),
+      meshDesignsStepSkipped,
+      imprintDesignsStepSkipped: imprintStepSkipped.size,
+    },
+    unbuildableBins: new Set([...unbuildable.values()].flatMap((skipped) => skipped.bins)),
+    totals: { filamentGrams: totalGrams, printTimeMinutes: totalMinutes },
+  };
+}

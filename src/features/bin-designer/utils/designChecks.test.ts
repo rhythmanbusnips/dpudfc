@@ -1,0 +1,45 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { describe, expect, it } from 'vitest';
+import { DEFAULT_BIN_PARAMS } from '../constants/defaults';
+import { checkDesignOnBed, checkDesignOnBedMembers } from './designChecks';
+
+describe('checkDesignOnBed', () => {
+  const params = DEFAULT_BIN_PARAMS;
+
+  it('finds nothing in the default bin', () => {
+    expect(checkDesignOnBed(params, 256, 256)).toEqual([]);
+  });
+
+  it('reads the bed from its arguments, each side apart', () => {
+    const long = { ...params, width: 6, depth: 2 };
+    expect(checkDesignOnBed(long, 256, 256)).toEqual([]);
+    expect(checkDesignOnBed(long, 180, 180)).toEqual([
+      { code: 'needsSplit', severity: 'warning', mm: 180 },
+    ]);
+    expect(checkDesignOnBed(long, 300, 100)).toEqual([]);
+    expect(checkDesignOnBed({ ...long, depth: 3 }, 300, 100)).toEqual([
+      { code: 'needsSplit', severity: 'warning', mm: 300 },
+    ]);
+  });
+
+  it('reports a bin that stays whole and is larger than the bed as a problem', () => {
+    expect(
+      checkDesignOnBed({ ...params, width: 8, depth: 8, splitToFitBed: false }, 256, 256)
+    ).toEqual([{ code: 'partOverBed', severity: 'problem', mm: 256 }]);
+  });
+
+  it('names the setting that is outside its range', () => {
+    expect(checkDesignOnBed({ ...params, width: 60 }, 256, 256)).toContainEqual({
+      code: 'sizeOutOfRange',
+      severity: 'problem',
+      key: 'width',
+    });
+  });
+
+  it('gives each finding no members, so a comparison keys it by its code and key', () => {
+    const wide = { ...params, width: 60 };
+    expect(checkDesignOnBedMembers(wide, 256, 256)).toEqual(
+      checkDesignOnBed(wide, 256, 256).map((finding) => ({ finding, members: [] }))
+    );
+  });
+});

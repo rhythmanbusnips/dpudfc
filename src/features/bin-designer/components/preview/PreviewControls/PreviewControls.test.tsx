@@ -1,0 +1,156 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, act } from '@testing-library/react';
+import { useSettingsStore } from '@/core/store';
+import { PreviewControls } from './PreviewControls';
+
+describe('PreviewControls', () => {
+  const defaultProps = {
+    wireframe: false,
+    xray: false,
+    projection: 'perspective' as const,
+    previewColor: '#d4d8dc',
+    activePreset: null as 'front' | 'side' | 'top' | 'isometric' | null,
+    onWireframeToggle: vi.fn(),
+    onXrayToggle: vi.fn(),
+    onProjectionToggle: vi.fn(),
+    onColorChange: vi.fn(),
+    onCameraPreset: vi.fn(),
+    onResetView: vi.fn(),
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('renders without crashing', () => {
+    render(<PreviewControls {...defaultProps} />);
+    expect(screen.getAllByRole('button').length).toBeGreaterThan(0);
+  });
+
+  it('renders camera preset buttons', () => {
+    render(<PreviewControls {...defaultProps} />);
+    expect(screen.getAllByLabelText(/Front camera view/).length).toBeGreaterThan(0);
+    expect(screen.getAllByLabelText(/Side camera view/).length).toBeGreaterThan(0);
+    expect(screen.getAllByLabelText(/Top camera view/).length).toBeGreaterThan(0);
+    expect(screen.getAllByLabelText(/Iso camera view/).length).toBeGreaterThan(0);
+  });
+
+  it('calls onCameraPreset when preset button clicked', () => {
+    render(<PreviewControls {...defaultProps} />);
+    const frontButtons = screen.getAllByLabelText(/Front camera view/);
+    fireEvent.click(frontButtons[0]);
+    expect(defaultProps.onCameraPreset).toHaveBeenCalledWith('front');
+  });
+
+  it('calls onResetView when reset button clicked', () => {
+    render(<PreviewControls {...defaultProps} />);
+    const resetButtons = screen.getAllByLabelText(/Reset camera view/);
+    fireEvent.click(resetButtons[0]);
+    expect(defaultProps.onResetView).toHaveBeenCalled();
+  });
+
+  it('calls onWireframeToggle when wireframe button clicked', () => {
+    render(<PreviewControls {...defaultProps} />);
+    const wireframeButtons = screen.getAllByLabelText(/Toggle wireframe/);
+    fireEvent.click(wireframeButtons[0]);
+    expect(defaultProps.onWireframeToggle).toHaveBeenCalled();
+  });
+
+  it('shows active state for wireframe when enabled', () => {
+    render(<PreviewControls {...defaultProps} wireframe={true} />);
+    const wireframeButtons = screen.getAllByLabelText(/Toggle wireframe/);
+    expect(wireframeButtons[0]).toHaveClass('bg-accent');
+  });
+
+  it('shows active state for camera preset', () => {
+    render(<PreviewControls {...defaultProps} activePreset="front" />);
+    const frontButtons = screen.getAllByLabelText(/Front camera view/);
+    expect(frontButtons[0]).toHaveClass('bg-accent');
+  });
+
+  it('opens color picker when color button clicked', () => {
+    render(<PreviewControls {...defaultProps} />);
+    const colorButtons = screen.getAllByLabelText(/Change preview color/);
+    fireEvent.click(colorButtons[0]);
+    expect(screen.getAllByRole('listbox').length).toBeGreaterThan(0);
+  });
+
+  it('closes color picker on outside click', () => {
+    render(<PreviewControls {...defaultProps} />);
+    const colorButtons = screen.getAllByLabelText(/Change preview color/);
+    fireEvent.click(colorButtons[0]);
+    expect(screen.getAllByRole('listbox').length).toBeGreaterThan(0);
+
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryAllByRole('listbox').length).toBe(0);
+  });
+
+  describe('preview background', () => {
+    afterEach(() => {
+      act(() => useSettingsStore.getState().resetSettingKeys(['previewBackground']));
+    });
+
+    it('keeps the popover open after a background pick', () => {
+      render(<PreviewControls {...defaultProps} />);
+      fireEvent.click(screen.getAllByLabelText(/Change preview color/)[0]);
+      fireEvent.click(screen.getAllByRole('option', { name: 'White color' })[0]);
+      expect(useSettingsStore.getState().settings.previewBackground).toBe('#ffffff');
+      expect(screen.getAllByRole('listbox', { name: 'Background colors' }).length).toBeGreaterThan(
+        0
+      );
+    });
+
+    it('offers only the background while multi-color is on', () => {
+      render(<PreviewControls {...defaultProps} backgroundOnly />);
+      expect(screen.queryAllByLabelText(/Change preview color/)).toHaveLength(0);
+      fireEvent.click(screen.getAllByRole('button', { name: 'Background' })[0]);
+      expect(screen.getAllByRole('listbox', { name: 'Background colors' }).length).toBeGreaterThan(
+        0
+      );
+      expect(screen.queryAllByRole('listbox', { name: /preview color options/i })).toHaveLength(0);
+    });
+  });
+
+  it('hides color picker button when hideColorPicker is true', () => {
+    render(<PreviewControls {...defaultProps} hideColorPicker />);
+    expect(screen.queryAllByLabelText(/Change preview color/).length).toBe(0);
+  });
+
+  describe('labels follow the preview width, not the window', () => {
+    it('shows the labels from a 48rem preview up', () => {
+      render(<PreviewControls {...defaultProps} />);
+      expect(screen.getByText('Wire')).toHaveClass('hidden', '@min-[48rem]:inline');
+    });
+
+    it('waits for a 60rem preview when the split toggle widens the bar', () => {
+      render(
+        <PreviewControls
+          {...defaultProps}
+          needsSplit
+          splitViewMode="assembled"
+          onSplitViewModeChange={vi.fn()}
+        />
+      );
+      expect(screen.getByText('Wire')).toHaveClass('hidden', '@min-[60rem]:inline');
+    });
+
+    it('keeps the split buttons named when their text hides', () => {
+      render(
+        <PreviewControls
+          {...defaultProps}
+          needsSplit
+          splitViewMode="assembled"
+          onSplitViewModeChange={vi.fn()}
+        />
+      );
+      const assembled = screen.getAllByRole('button', { name: 'Assembled' });
+      expect(assembled.some((b) => b.getAttribute('aria-label') === 'Assembled')).toBe(true);
+    });
+  });
+
+  it('shows color picker button when hideColorPicker is false', () => {
+    render(<PreviewControls {...defaultProps} hideColorPicker={false} />);
+    expect(screen.getAllByLabelText(/Change preview color/).length).toBeGreaterThan(0);
+  });
+});

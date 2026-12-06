@@ -1,0 +1,1168 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveCutoutDrop, resolveCutoutSpan } from '@/shared/utils/wallCutoutPosition';
+import { renderHook } from '@testing-library/react';
+import { useSyncPhysicalUnits } from '@/features/bin-designer/hooks/useSyncPhysicalUnits';
+import { cutoutWallHeightMm, maxCutoutTopOffsetMm } from '@/shared/utils/cutoutFill';
+import type { BrowserCall, PreparedCall } from '@/agent/client/session';
+import { formatProposeDesignChanges } from '@/agent/contract';
+import { useHistoryStore } from '@/core/cqrs/undo/historyStore';
+import { isOk } from '@/core/result';
+import { useLayoutStore } from '@/core/store';
+import { binId, designId, gridUnits, heightUnits, mm } from '@/core/types';
+import type * as BinDesignChecks from '@/features/bin-designer/utils/binDesignChecks';
+import type * as BinDesigner from '@/features/bin-designer';
+import { loadDesign, saveDesign, useDesignerStore } from '@/features/bin-designer';
+import { closeDesignerDb } from '@/features/bin-designer/storage/DesignerStorage';
+import { loadRegistry } from '@/features/bin-designer/store/customBinRegistry';
+import type { DesignCallData } from '@/features/ask-ai/utils/designCalls';
+import type { DesignId } from '@/core/types';
+import { commandBus } from '@/core/cqrs';
+import { createCqrsMutations } from '@/core/cqrs/integration/mutationsAdapter';
+import { createTestBin, createTestLayout, resetAllStores } from '@/test/testUtils';
+import { applyDesignCall, DESIGN_RULES, designOwner, prepareDesignCall } from './designerChanges';
+import { prepareDesignChanges } from '@/agent/changes/designChanges';
+import { hostBuilds } from '@/features/bin-designer/utils/buildHost';
+import { waitForAppliedBuild } from './appliedBuild';
+import type * as CollabMode from '@/shared/hooks/useCollabMode';
+import { cpuTimeMs, timeBudget } from '@/test/timeBudget';
+
+const checks = vi.hoisted(() => ({ fail: false }));
+vi.mock('@/features/bin-designer/utils/binDesignChecks', async (importOriginal) => {
+  const real = await importOriginal<typeof BinDesignChecks>();
+  return {
+    ...real,
+    checkBinDesignMembers: (...args: Parameters<typeof real.checkBinDesignMembers>) => {
+      if (checks.fail) throw new Error('check failed');
+      return real.checkBinDesignMembers(...args);
+    },
+  };
+});
+const saves = vi.hoisted(() => ({ failName: null as string | null }));
+vi.mock('@/features/bin-designer', async (importOriginal) => {
+  const real = await importOriginal<typeof BinDesigner>();
+  const { err, storageNotSaved } = await import('@/core/result');
+  return {
+    ...real,
+    saveDesign: (...args: Parameters<typeof real.saveDesign>) =>
+      args[0].name === saves.failName
+        ? Promise.resolve(err(storageNotSaved()))
+        : real.saveDesign(...args),
+  };
+});
+const collab = vi.hoisted(() => ({ isCollaborative: false }));
+const gate = vi.hoisted(() => ({ saved: true, onSettle: (): void => undefined }));
+vi.mock('@/features/bin-designer/hooks/designSaveGate', () => ({
+  settleDesignSaves: () => {
+    gate.onSettle();
+    return Promise.resolve(gate.saved);
+  },
+}));
+vi.mock('@/shared/hooks/useCollabMode', async (importOriginal) => ({
+  ...(await importOriginal<typeof CollabMode>()),
+  resolveCollabMode: () => ({
+    isCollaborative: collab.isCollaborative,
+    canEdit: true,
+    shareId: null,
+  }),
+}));
+
+function deleteDb(name: string): Promise<void> {
+  return new Promise((resolve) => {
+    const req = indexedDB.deleteDatabase(name);
+    req.onsuccess = () => resolve();
+    req.onerror = () => resolve();
+    req.onblocked = () => resolve();
+  });
+}
+
+let seq = 0;
+const call = (set: { path: string; value: unknown }[], extra: object = {}): BrowserCall => ({
+  id: `toolu_${++seq}`,
+  name: 'propose_design_changes',
+  input: { summary: 'Make it wider', target: 'open', set, ...extra },
+});
+
+async function prepared(browser: BrowserCall): Promise<PreparedCall> {
+  const result = await prepareDesignCall(browser);
+  if (result === null) throw new Error('not a design call');
+  return result;
+}
+
+const tape = { shape: 'circle', x: 10, y: 10, width: 30, depth: 30, cutDepth: 5 };
+
+const linked = (id: string, x: number) =>
+  createTestBin({ id: binId(id), x: gridUnits(x), linkedDesignId: designId('d1') });
+
+beforeEach(async () => {
+  checks.fail = false;
+  saves.failName = null;
+  collab.isCollaborative = false;
+  gate.saved = true;
+  gate.onSettle = () => undefined;
+  window.history.replaceState({}, '', '/');
+  resetAllStores();
+  useHistoryStore.getState().clear();
+  localStorage.clear();
+  closeDesignerDb();
+  await deleteDb('gridfinity-designer-v1');
+  useDesignerStore.setState({ currentDesignId: 'd1', designName: 'Screw bin' });
+  useDesignerStore.getState().setParams({ width: 1, depth: 1, height: 3 });
+  useDesignerStore.setState({ history: { past: [], future: [] } });
+});
+
+describe('prepareDesignCall', () => {
+  it('lists the changes and the placed bins that resize with the design', async () => {
+    useLayoutStore.setState({
+      layout: createTestLayout({ bins: [linked('a', 0), linked('b', 4)] }),
+    });
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    expect(card.settled).toBeUndefined();
+    expect(card.data).toMatchObject({
+      tool: 'design',
+      target: 'open',
+      designId: 'd1',
+      changes: [{ path: 'width', from: 1, to: 2 }],
+      plan: { resize: 2, locked: 0, unlink: 0, variantBins: 0, collab: false },
+    } satisfies Partial<DesignCallData>);
+  });
+
+  it('counts a placed bin with no room for the new size as one that unlinks', async () => {
+    useLayoutStore.setState({
+      layout: createTestLayout({ bins: [linked('a', 0), linked('b', 1)] }),
+    });
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    expect((card.data as DesignCallData).plan).toMatchObject({ resize: 1, unlink: 1 });
+  });
+
+  it('refuses a design that is not a bin, and a variant, which its parent sets', async () => {
+    useDesignerStore.setState({ itemKind: 'toolRack' });
+    expect((await prepared(call([{ path: 'width', value: 2 }]))).settled).toMatchObject({
+      outcome: 'refused',
+    });
+    useDesignerStore.setState({ itemKind: 'bin' });
+    const params = useDesignerStore.getState().params;
+    const parent = await saveDesign({
+      name: 'Parent',
+      params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+    });
+    if (!isOk(parent)) throw new Error('no parent');
+    const variant = await saveDesign({
+      name: 'Variant',
+      params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+      variantOf: parent.value.id,
+    });
+    if (!isOk(variant)) throw new Error('no variant');
+    useDesignerStore.setState({ currentDesignId: variant.value.id });
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    expect(card.settled).toMatchObject({ outcome: 'refused', path: null });
+    expect(JSON.stringify(card.settled)).toContain('variant');
+  });
+
+  it('leans a wall at a draft angle, with the flare the designer derives', async () => {
+    const card = await prepared(
+      call([
+        {
+          path: 'overhang',
+          value: {
+            enabled: true,
+            left: 0,
+            right: 0,
+            front: 0,
+            back: 0,
+            taper: {
+              enabled: true,
+              profile: 'draft',
+              bandHeight: 0,
+              left: 0,
+              right: 0,
+              front: 0,
+              back: 0,
+              angleDeg: { left: 0, right: 3, front: 0, back: 0 },
+            },
+          },
+        },
+      ])
+    );
+    expect(card.settled).toBeUndefined();
+    const change = (card.data as DesignCallData).changes.find((c) => c.path === 'overhang');
+    const to = change?.to as { right?: number; taper?: { right?: number } } | undefined;
+    expect(to?.taper?.right).toBeGreaterThan(0);
+    expect(to?.right).toBe(to?.taper?.right);
+  });
+
+  it('clears the mm sizes that a side keeps, so the open side spans the whole wall', async () => {
+    const { walls } = useDesignerStore.getState().params;
+    useDesignerStore.getState().setParams({
+      walls: { ...walls, front: { ...walls.front, enabled: true, widthMm: 20, depthMm: 10 } },
+    });
+    const card = await prepared(
+      call([
+        { path: 'walls.enabled', value: true },
+        { path: 'walls.shape', value: 'u-shape' },
+        { path: 'walls.front.enabled', value: true },
+        { path: 'walls.front.width', value: 100 },
+        { path: 'walls.front.depth', value: 100 },
+        { path: 'walls.front.widthMm', value: null },
+        { path: 'walls.front.depthMm', value: null },
+      ])
+    );
+    expect(card.settled).toBeUndefined();
+    expect(await applyDesignCall(card, createCqrsMutations(commandBus))).toMatchObject({
+      outcome: 'applied',
+    });
+    const { front } = useDesignerStore.getState().params.walls;
+    expect(resolveCutoutSpan(front, 80)).toBe(80);
+    expect(resolveCutoutDrop(front, 30)).toBe(30);
+  });
+
+  it('opens one side of a bin with the largest U-shaped wall cutout, and Apply cuts that wall alone', async () => {
+    const card = await prepared(
+      call([
+        { path: 'walls.enabled', value: true },
+        { path: 'walls.shape', value: 'u-shape' },
+        { path: 'walls.front.enabled', value: true },
+        { path: 'walls.front.width', value: 100 },
+        { path: 'walls.front.depth', value: 100 },
+        { path: 'walls.back.enabled', value: false },
+        { path: 'walls.left.enabled', value: false },
+        { path: 'walls.right.enabled', value: false },
+      ])
+    );
+    expect(card.settled).toBeUndefined();
+    const result = await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(result).toMatchObject({ outcome: 'applied' });
+    const { walls } = useDesignerStore.getState().params;
+    expect(walls).toMatchObject({
+      enabled: true,
+      shape: 'u-shape',
+      front: { enabled: true, width: 100, depth: 100 },
+    });
+    expect([walls.back.enabled, walls.left.enabled, walls.right.enabled]).toEqual([
+      false,
+      false,
+      false,
+    ]);
+  });
+
+  it('answers at once when the design already has the values', async () => {
+    expect((await prepared(call([{ path: 'width', value: 1 }]))).settled).toMatchObject({
+      outcome: 'refused',
+    });
+  });
+});
+
+describe('applyDesignCall', () => {
+  it('writes the changes as one designer step and resizes the linked bins in one layout step', async () => {
+    useLayoutStore.setState({ layout: createTestLayout({ bins: [linked('a', 0)] }) });
+    const card = await prepared(
+      call([
+        { path: 'width', value: 2 },
+        { path: 'height', value: 6 },
+      ])
+    );
+    const result = await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(result).toEqual({
+      outcome: 'applied',
+      created: false,
+      resized: 1,
+      unlinked: 0,
+      findings: [],
+    });
+    expect(useDesignerStore.getState().params).toMatchObject({ width: 2, height: 6 });
+    expect(useDesignerStore.getState().history.past).toHaveLength(1);
+    expect(useHistoryStore.getState().past).toHaveLength(1);
+    expect(useLayoutStore.getState().layout.bins[0]).toMatchObject({
+      width: gridUnits(2),
+      height: heightUnits(6),
+    });
+
+    expect(designOwner.canUndo(card.id)).toBe(true);
+    designOwner.undo(card.id);
+    expect(useDesignerStore.getState().params).toMatchObject({ width: 1, height: 3 });
+    expect(useLayoutStore.getState().layout.bins[0]).toMatchObject({ width: gridUnits(1) });
+    expect(designOwner.canUndo(card.id)).toBe(false);
+  });
+
+  it('leaves the linked bins of a live shared layout to the room', async () => {
+    collab.isCollaborative = true;
+    useLayoutStore.setState({ layout: createTestLayout({ bins: [linked('a', 0)] }) });
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    expect((card.data as DesignCallData).plan).toMatchObject({ collab: true });
+    expect(await applyDesignCall(card, createCqrsMutations(commandBus))).toMatchObject({
+      resized: 0,
+    });
+    expect(useLayoutStore.getState().layout.bins[0]).toMatchObject({ width: gridUnits(1) });
+  });
+
+  it('offers no Undo once another design is open or a later edit is on top', async () => {
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(designOwner.canUndo(card.id)).toBe(true);
+    useDesignerStore.getState().setParams({ depth: 2 });
+    expect(designOwner.canUndo(card.id)).toBe(false);
+    useDesignerStore.getState().undo();
+    useDesignerStore.setState({ currentDesignId: 'd2' });
+    expect(designOwner.canUndo(card.id)).toBe(false);
+  });
+
+  it('refuses when the reader opened another design before Apply', async () => {
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    useDesignerStore.setState({ currentDesignId: 'd2' });
+    expect(await applyDesignCall(card, createCqrsMutations(commandBus))).toMatchObject({
+      outcome: 'refused',
+    });
+    expect(useDesignerStore.getState().params.width).toBe(1);
+  });
+
+  it('saves a new design from the defaults with its name', async () => {
+    const card = await prepared(
+      call([{ path: 'width', value: 3 }], { target: 'new', name: 'Spice tray' })
+    );
+    expect(card.data).toMatchObject({ target: 'new', name: 'Spice tray', plan: null });
+    const made = await applyDesignCall(card, createCqrsMutations(commandBus));
+    const opened = new URLSearchParams(window.location.search).get('id');
+    expect(window.location.pathname).toBe('/designer');
+    expect(opened).toBeTruthy();
+    // The answer names the new design, so a layout change can link bins to it.
+    expect(made).toEqual({
+      outcome: 'applied',
+      created: true,
+      designId: opened,
+      resized: 0,
+      unlinked: 0,
+      findings: [],
+    });
+    expect(formatProposeDesignChanges(made, 'Spice tray')).toContain(
+      `with the id ${JSON.stringify(opened)}`
+    );
+  });
+});
+
+describe('the build that the result of Apply waits for', () => {
+  const live = new AbortController().signal;
+  let unhost: () => void = () => undefined;
+  beforeEach(() => {
+    unhost = hostBuilds();
+  });
+  afterEach(() => {
+    unhost();
+  });
+
+  it('is the build of the written design, or of the new design once it opens', async () => {
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    await applyDesignCall(card, createCqrsMutations(commandBus), true);
+    const { generation } = useDesignerStore.getState();
+    useDesignerStore.setState({
+      generation: { ...generation, status: 'complete', builtEpoch: generation.epoch },
+    });
+    await expect(waitForAppliedBuild(card.id, live)).resolves.toMatchObject({ state: 'built' });
+
+    const fresh = await prepared(
+      call([{ path: 'width', value: 3 }], { target: 'new', name: 'Tray' })
+    );
+    await applyDesignCall(fresh, createCqrsMutations(commandBus), true);
+    // Nothing opens the new design in this test, so it never builds.
+    await expect(waitForAppliedBuild(fresh.id, live, 20)).resolves.toMatchObject({
+      state: 'unopened',
+    });
+  });
+
+  it('is nothing for an Apply that refused, or that no chat waits on', async () => {
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    useDesignerStore.setState({ currentDesignId: 'd2' });
+    await applyDesignCall(card, createCqrsMutations(commandBus), true);
+    await expect(waitForAppliedBuild(card.id, live)).resolves.toBeUndefined();
+
+    useDesignerStore.setState({ currentDesignId: null });
+    const reviewed = await prepared(call([{ path: 'width', value: 3 }]));
+    await expect(applyDesignCall(reviewed, createCqrsMutations(commandBus))).resolves.toMatchObject(
+      {
+        outcome: 'applied',
+      }
+    );
+    await expect(waitForAppliedBuild(reviewed.id, live)).resolves.toBeUndefined();
+  });
+});
+
+describe('more designs in one card', () => {
+  const size = (width: number, depth: number) => [
+    { path: 'width', value: width },
+    { path: 'depth', value: depth },
+    { path: 'height', value: 6 },
+  ];
+  const sizeChanges = (width: number, depth: number) => [
+    { path: 'width', to: width },
+    { path: 'depth', to: depth },
+    { path: 'height', to: 6 },
+  ];
+  const trays = (): BrowserCall =>
+    call(size(1, 1), {
+      target: 'new',
+      name: 'Tray 1x1',
+      more: [
+        { name: 'Tray 3x1', set: size(3, 1) },
+        { name: 'Tray 3x4', set: size(3, 4) },
+      ],
+    });
+
+  it('lists each design on the card, makes them in order, and opens the first', async () => {
+    const card = await prepared(trays());
+    expect(card.settled).toBeUndefined();
+    expect(card.data).toMatchObject({
+      target: 'new',
+      name: 'Tray 1x1',
+      changes: sizeChanges(1, 1),
+      more: [
+        { name: 'Tray 3x1', changes: sizeChanges(3, 1) },
+        { name: 'Tray 3x4', changes: sizeChanges(3, 4) },
+      ],
+    });
+    const made = await applyDesignCall(card, createCqrsMutations(commandBus));
+    if (made.outcome !== 'applied' || made.designIds === undefined) throw new Error('not made');
+    expect(made.designIds).toHaveLength(3);
+    expect(made.designId).toBe(made.designIds[0]);
+    expect(new URLSearchParams(window.location.search).get('id')).toBe(made.designIds[0]);
+    const loaded = await Promise.all(made.designIds.map((id) => loadDesign(designId(id))));
+    expect(
+      loaded.map((result) => {
+        if (!isOk(result)) throw new Error('not loaded');
+        const { name, params } = result.value;
+        return [name, params?.width, params?.depth, params?.height];
+      })
+    ).toEqual([
+      ['Tray 1x1', 1, 1, 6],
+      ['Tray 3x1', 3, 1, 6],
+      ['Tray 3x4', 3, 4, 6],
+    ]);
+    const text = formatProposeDesignChanges(made, 'Trays');
+    for (const id of made.designIds) expect(text).toContain(JSON.stringify(id));
+    expect(text).toContain('propose_changes');
+    expect(
+      made.designIds.map((id) => {
+        const entry = loadRegistry().find((ref) => ref.id === id);
+        return [entry?.name, entry?.width, entry?.depth, entry?.height];
+      })
+    ).toEqual([
+      ['Tray 1x1', 1, 1, 6],
+      ['Tray 3x1', 3, 1, 6],
+      ['Tray 3x4', 3, 4, 6],
+    ]);
+  });
+
+  it('refuses the card when one design is refused, naming its place', async () => {
+    const card = await prepared(
+      call([{ path: 'height', value: 6 }], {
+        target: 'new',
+        name: 'Tray',
+        more: [
+          { name: 'Tray 2', set: [{ path: 'width', value: 2 }] },
+          { name: 'Tray 3', set: [{ path: 'cutouts', value: [] }] },
+        ],
+      })
+    );
+    expect(card.settled).toMatchObject({ outcome: 'refused', path: 'more.1.set.0' });
+  });
+
+  it('refuses more with target open', async () => {
+    const card = await prepared(
+      call([{ path: 'width', value: 2 }], {
+        more: [{ name: 'Tray 2', set: [{ path: 'width', value: 3 }] }],
+      })
+    );
+    expect(card.settled).toMatchObject({ outcome: 'refused' });
+    expect(useDesignerStore.getState().params.width).toBe(1);
+  });
+
+  it('names the designs that it made when a later save fails', async () => {
+    const card = await prepared(trays());
+    saves.failName = 'Tray 3x4';
+    const made = await applyDesignCall(card, createCqrsMutations(commandBus));
+    if (made.outcome !== 'refused') throw new Error('not refused');
+    expect(made.made?.map((design) => design.name)).toEqual(['Tray 1x1', 'Tray 3x1']);
+    for (const design of made.made ?? []) {
+      expect(isOk(await loadDesign(designId(design.designId)))).toBe(true);
+      expect(loadRegistry().some((ref) => ref.id === design.designId)).toBe(true);
+    }
+    const text = formatProposeDesignChanges(made, 'Trays');
+    expect(text).toContain('Tray 3x1');
+    expect(text).toContain(JSON.stringify(made.made?.[1]?.designId));
+    expect(text).not.toContain('Nothing changed');
+  });
+});
+
+describe('a copy of the open design', () => {
+  const initial = useDesignerStore.getState();
+  afterEach(() => {
+    useDesignerStore.setState(initial, true);
+  });
+
+  async function openViceGrips(): Promise<DesignId> {
+    const params = useDesignerStore.getState().params;
+    const pocket = { rotation: 0, cornerRadius: 0, label: '', groupId: null, cutDepth: 5 };
+    useDesignerStore.getState().setParams({
+      width: 5,
+      depth: 5,
+      height: 8,
+      style: 'solid',
+      base: { ...params.base, solid: true },
+      cutouts: [{ ...pocket, id: 'p1', shape: 'rectangle', x: 5, y: 5, width: 20, depth: 10 }],
+    });
+    const saved = await saveDesign({
+      name: 'Vice Grips',
+      params: useDesignerStore.getState().params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+    });
+    if (!isOk(saved)) throw new Error('not saved');
+    useDesignerStore.setState({
+      currentDesignId: saved.value.id,
+      designName: 'Vice Grips',
+      history: { past: [], future: [] },
+    });
+    return saved.value.id;
+  }
+  const copy = (set: { path: string; value: unknown }[], extra: object = {}) =>
+    call(set, { target: 'copy', name: 'Vice Grips 6', ...extra });
+
+  it('makes the copy from the open design, opens it, and leaves the original and its bins as they are', async () => {
+    const original = await openViceGrips();
+    const before = useDesignerStore.getState().params;
+    const bins = [0, 6].map((x) =>
+      createTestBin({ id: binId(`b${x}`), x: gridUnits(x), linkedDesignId: designId(original) })
+    );
+    useLayoutStore.setState({ layout: createTestLayout({ bins }) });
+    const card = await prepared(copy([{ path: 'width', value: 6 }]));
+    expect(card.settled).toBeUndefined();
+    expect(card.data).toMatchObject({
+      target: 'copy',
+      name: 'Vice Grips 6',
+      source: 'Vice Grips',
+      plan: null,
+      changes: [{ path: 'width', from: 5, to: 6 }],
+    });
+    const made = await applyDesignCall(card, createCqrsMutations(commandBus));
+    const opened = new URLSearchParams(window.location.search).get('id');
+    expect(made).toMatchObject({ outcome: 'applied', created: true, copy: true, designId: opened });
+    expect(opened).not.toBe(original);
+    expect(formatProposeDesignChanges(made, 'Copy')).toContain(
+      `copy of the open design, with the id ${JSON.stringify(opened)}`
+    );
+    const loadedCopy = await loadDesign(designId(opened ?? ''));
+    const loadedOriginal = await loadDesign(original);
+    if (!isOk(loadedCopy) || !isOk(loadedOriginal)) throw new Error('not loaded');
+    expect(loadedCopy.value.name).toBe('Vice Grips 6');
+    expect(loadedCopy.value.params).toEqual({ ...before, width: 6 });
+    expect(loadedOriginal.value.params).toEqual(before);
+    expect(useDesignerStore.getState().params).toBe(before);
+    expect(useLayoutStore.getState().layout.bins.map((bin) => bin.linkedDesignId)).toEqual([
+      original,
+      original,
+    ]);
+  });
+
+  it('copies the design as it is when set is empty, with a new id and name only', async () => {
+    const original = await openViceGrips();
+    const before = useDesignerStore.getState().params;
+    const card = await prepared(copy([]));
+    expect(card.settled).toBeUndefined();
+    const made = await applyDesignCall(card, createCqrsMutations(commandBus));
+    if (made.outcome !== 'applied' || made.designId === undefined) throw new Error('no copy');
+    const loaded = await loadDesign(designId(made.designId));
+    if (!isOk(loaded)) throw new Error('not loaded');
+    expect(made.designId).not.toBe(original);
+    expect(loaded.value.name).toBe('Vice Grips 6');
+    expect(loaded.value.params).toEqual(before);
+  });
+
+  it('refuses with no bin design open, and a variant, naming its parent', async () => {
+    useDesignerStore.setState({ itemKind: 'toolRack' });
+    expect((await prepared(copy([{ path: 'width', value: 2 }]))).settled).toMatchObject({
+      outcome: 'refused',
+    });
+    useDesignerStore.setState({ itemKind: 'bin' });
+    const parent = await openViceGrips();
+    const variant = await saveDesign({
+      name: 'Variant',
+      params: useDesignerStore.getState().params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+      variantOf: parent,
+    });
+    if (!isOk(variant)) throw new Error('no variant');
+    useDesignerStore.setState({ currentDesignId: variant.value.id });
+    const card = await prepared(copy([{ path: 'width', value: 2 }]));
+    expect(card.settled).toMatchObject({ outcome: 'refused', path: null });
+    expect(JSON.stringify(card.settled)).toContain('Open the parent design');
+  });
+
+  it('refuses at Apply when the reader opened another design', async () => {
+    await openViceGrips();
+    const card = await prepared(copy([{ path: 'width', value: 6 }]));
+    useDesignerStore.setState({ currentDesignId: 'd2' });
+    expect(await applyDesignCall(card, createCqrsMutations(commandBus))).toMatchObject({
+      outcome: 'refused',
+    });
+  });
+
+  it('carries the tags, credit and export naming of the original, but not its published id', async () => {
+    const original = await openViceGrips();
+    const stored = await loadDesign(original);
+    if (!isOk(stored)) throw new Error('not loaded');
+    const lineage = {
+      parentId: 'c1',
+      rootId: 'c0',
+      parentName: 'Pliers',
+      parentAuthorName: 'Ada',
+      rootAuthorName: 'Grace',
+    };
+    const exportFileNameConfig = { style: 'custom' as const, customName: 'grips' };
+    await saveDesign({
+      ...stored.value,
+      tags: ['tools'],
+      lineage,
+      exportFileNameConfig,
+      publishedId: 'pub1',
+    });
+    const card = await prepared(copy([{ path: 'width', value: 6 }]));
+    const made = await applyDesignCall(card, createCqrsMutations(commandBus));
+    if (made.outcome !== 'applied' || made.designId === undefined) throw new Error('no copy');
+    const loaded = await loadDesign(designId(made.designId));
+    if (!isOk(loaded)) throw new Error('not loaded');
+    expect(loaded.value).toMatchObject({ tags: ['tools'], lineage, exportFileNameConfig });
+    expect(loaded.value.publishedId).toBeUndefined();
+  });
+
+  it('does not open the copy when the reader opened another design while it saved', async () => {
+    await openViceGrips();
+    window.history.pushState({}, '', '/designer');
+    const card = await prepared(copy([{ path: 'width', value: 6 }]));
+    gate.onSettle = () => useDesignerStore.setState({ currentDesignId: 'd2' });
+    const made = await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(made).toMatchObject({ outcome: 'refused' });
+    expect(window.location.search).toBe('');
+  });
+
+  it('does not open the copy when the reader left the designer while it saved', async () => {
+    await openViceGrips();
+    window.history.pushState({}, '', '/designer');
+    const card = await prepared(copy([{ path: 'width', value: 6 }]));
+    gate.onSettle = () => window.history.pushState({}, '', '/');
+    const made = await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(made).toMatchObject({ outcome: 'refused' });
+    expect(window.location.pathname).toBe('/');
+  });
+});
+
+describe('the checks of a design change', () => {
+  const smallBed = (): void =>
+    useLayoutStore.setState((state) => ({
+      layout: { ...state.layout, printBedSize: mm(180), printBedDepth: mm(180) },
+    }));
+  const split = (added: boolean) => expect.objectContaining({ code: 'needsSplit', added });
+
+  it('checks the proposed design on the open layout bed, and marks what the live design lacks', async () => {
+    smallBed();
+    const card = await prepared(
+      call([
+        { path: 'width', value: 5 },
+        { path: 'depth', value: 5 },
+      ])
+    );
+    expect((card.data as DesignCallData).findings).toEqual([split(true)]);
+    const applied = await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(applied).toMatchObject({ outcome: 'applied', findings: [split(true)] });
+  });
+
+  it('does not mark a finding that the live design has already', async () => {
+    smallBed();
+    useDesignerStore.getState().setParams({ width: 5, depth: 5 });
+    const card = await prepared(call([{ path: 'height', value: 6 }]));
+    expect((card.data as DesignCallData).findings).toEqual([split(false)]);
+    const applied = await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(applied).toMatchObject({ findings: [split(false)] });
+  });
+
+  it('marks each finding of a new design as added', async () => {
+    smallBed();
+    useDesignerStore.getState().setParams({ width: 5, depth: 5 });
+    const card = await prepared(
+      call(
+        [
+          { path: 'width', value: 5 },
+          { path: 'depth', value: 5 },
+        ],
+        { target: 'new', name: 'Big tray' }
+      )
+    );
+    expect((card.data as DesignCallData).findings).toEqual([split(true)]);
+    const made = await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(made).toMatchObject({ created: true, findings: [split(true)] });
+  });
+
+  it('gives checksFailed, never an empty list, when the checks throw', async () => {
+    checks.fail = true;
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    expect(card.data).toMatchObject({ checksFailed: true });
+    expect(card.data).not.toHaveProperty('findings');
+    const applied = await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(applied).toMatchObject({ outcome: 'applied', checksFailed: true });
+    expect(applied).not.toHaveProperty('findings');
+  });
+});
+
+describe('the design that Apply stores', () => {
+  it('is the design that the card and the preview show, with what the migration moves', async () => {
+    const card = await prepared(call([{ path: 'base.solid', value: true }]));
+    expect((card.data as DesignCallData).changes).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: 'style', to: 'solid' })])
+    );
+    expect(await applyDesignCall(card, createCqrsMutations(commandBus))).toMatchObject({
+      outcome: 'applied',
+    });
+    expect(useDesignerStore.getState().params).toMatchObject({
+      style: 'solid',
+      base: { solid: true },
+    });
+  });
+
+  it('keeps a fill that the change names on a fill held from the floor, as the card shows it', async () => {
+    const config = useDesignerStore.getState().params.cutoutConfig;
+    useDesignerStore
+      .getState()
+      .setParams({ cutoutConfig: { ...config, fillReference: 'floor', topOffset: 5 } });
+    const alone = await prepared(call([{ path: 'cutoutConfig.topOffset', value: 3 }]));
+    expect(await applyDesignCall(alone, createCqrsMutations(commandBus))).toMatchObject({
+      outcome: 'applied',
+    });
+    expect(useDesignerStore.getState().params.cutoutConfig.topOffset).toBe(3);
+
+    const raised = await prepared(
+      call([
+        { path: 'height', value: 5 },
+        { path: 'cutoutConfig.topOffset', value: 3 },
+      ])
+    );
+    expect(await applyDesignCall(raised, createCqrsMutations(commandBus))).toMatchObject({
+      outcome: 'applied',
+    });
+    expect(useDesignerStore.getState().params).toMatchObject({
+      height: 5,
+      cutoutConfig: { fillReference: 'floor', topOffset: 3 },
+    });
+  });
+
+  it('writes no named fill when a sync during the write moves the wall from the card', async () => {
+    // A design with units that are not the layout's, and a sync that puts the layout's back
+    // during setParams, as the DesignerPage does.
+    const config = useDesignerStore.getState().params.cutoutConfig;
+    useDesignerStore.getState().setParams({
+      heightUnitMm: 25,
+      cutoutConfig: { ...config, fillReference: 'floor', topOffset: 5 },
+    });
+    const card = await prepared(
+      call([
+        { path: 'height', value: 4 },
+        { path: 'cutoutConfig.topOffset', value: 50 },
+      ])
+    );
+    const stop = useDesignerStore.subscribe((state) => {
+      if (state.params.heightUnitMm !== 7)
+        useDesignerStore.setState({ params: { ...state.params, heightUnitMm: 7 } });
+    });
+    try {
+      await applyDesignCall(card, createCqrsMutations(commandBus));
+    } finally {
+      stop();
+    }
+    const params = useDesignerStore.getState().params;
+    expect(params.heightUnitMm).toBe(7);
+    expect(params.cutoutConfig.topOffset).toBeLessThanOrEqual(
+      maxCutoutTopOffsetMm(cutoutWallHeightMm(params))
+    );
+  });
+
+  it('refuses a new height unit with a rim fill past the old wall before the preview, with the units mounted', async () => {
+    renderHook(() => useSyncPhysicalUnits());
+    const config = useDesignerStore.getState().params.cutoutConfig;
+    useDesignerStore
+      .getState()
+      .setParams({ cutoutConfig: { ...config, fillReference: 'floor', topOffset: 5 } });
+    const before = useDesignerStore.getState().params;
+    const card = await prepared(
+      call([
+        { path: 'heightUnitMm', value: 25 },
+        { path: 'cutoutConfig.fillReference', value: 'rim' },
+        { path: 'cutoutConfig.topOffset', value: 50 },
+      ])
+    );
+    expect(card.data).toBeNull();
+    expect(card.settled).toMatchObject({ outcome: 'refused', path: 'heightUnitMm' });
+    expect(useDesignerStore.getState().params).toBe(before);
+  });
+
+  it('refuses, with no undo step, a change that the reader made by hand while the card waited', async () => {
+    const card = await prepared(call([{ path: 'height', value: 9 }]));
+    useDesignerStore.getState().setParams({ height: 9 });
+    const steps = useDesignerStore.getState().history.past.length;
+    expect(await applyDesignCall(card, createCqrsMutations(commandBus))).toMatchObject({
+      outcome: 'refused',
+    });
+    expect(useDesignerStore.getState().history.past).toHaveLength(steps);
+  });
+
+  it('makes no new design when the edits to the open design did not save', async () => {
+    gate.saved = false;
+    const card = await prepared(
+      call([{ path: 'width', value: 3 }], { target: 'new', name: 'Spice tray' })
+    );
+    expect(await applyDesignCall(card, createCqrsMutations(commandBus))).toMatchObject({
+      outcome: 'refused',
+    });
+    expect(window.location.search).not.toContain('Spice');
+  });
+});
+
+describe('the linked bins at Apply', () => {
+  it('unlinks a bin that the layout refuses at its new size, as the plan says', async () => {
+    // The drawer is 12 units tall, so a 15-unit bin does not fit in it.
+    useLayoutStore.setState({ layout: createTestLayout({ bins: [linked('a', 0)] }) });
+    const card = await prepared(call([{ path: 'height', value: 15 }]));
+    expect((card.data as DesignCallData).plan).toMatchObject({ resize: 0, unlink: 1 });
+    expect(await applyDesignCall(card, createCqrsMutations(commandBus))).toMatchObject({
+      resized: 0,
+      unlinked: 1,
+    });
+    expect(useLayoutStore.getState().layout.bins[0]).toMatchObject({ height: heightUnits(3) });
+    expect(useLayoutStore.getState().layout.bins[0]?.linkedDesignId ?? null).toBeNull();
+  });
+
+  it('offers the combined Undo only while both steps are the last of their histories', async () => {
+    useLayoutStore.setState({ layout: createTestLayout({ bins: [linked('a', 0)] }) });
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(designOwner.canUndo(card.id)).toBe(true);
+    createCqrsMutations(commandBus).updateBin(binId('a'), { label: 'Moved by hand' });
+    expect(designOwner.canUndo(card.id)).toBe(false);
+  });
+});
+
+describe('the design that a card is for', () => {
+  it('refuses at Apply when the reader started another unsaved design', async () => {
+    useDesignerStore.setState({ currentDesignId: null });
+    const card = await prepared(call([{ path: 'height', value: 9 }]));
+    useDesignerStore.getState().newDesign();
+    expect(await applyDesignCall(card, createCqrsMutations(commandBus))).toMatchObject({
+      outcome: 'refused',
+    });
+    expect(useDesignerStore.getState().params.height).not.toBe(9);
+  });
+
+  it('checks the design that is open after the variant read, not the one before it', async () => {
+    const params = useDesignerStore.getState().params;
+    const parent = await saveDesign({
+      name: 'Parent',
+      params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+    });
+    if (!isOk(parent)) throw new Error('no parent');
+    const variant = await saveDesign({
+      name: 'Variant',
+      params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+      variantOf: parent.value.id,
+    });
+    if (!isOk(variant)) throw new Error('no variant');
+    const pending = prepareDesignCall(call([{ path: 'height', value: 9 }]));
+    const session = useDesignerStore.getState().designSession;
+    useDesignerStore.setState({ currentDesignId: variant.value.id, designSession: session + 1 });
+    expect((await pending)?.settled).toMatchObject({ outcome: 'refused' });
+  });
+
+  it('refuses at Apply when the linked-bin plan moved since the card showed it', async () => {
+    useLayoutStore.setState({ layout: createTestLayout({ bins: [linked('a', 0)] }) });
+    const card = await prepared(call([{ path: 'width', value: 2 }]));
+    expect((card.data as DesignCallData).plan).toMatchObject({ resize: 1, unlink: 0 });
+    // A bin placed next to it leaves no room for the wider size.
+    createCqrsMutations(commandBus).addBin(createTestBin({ id: binId('b'), x: gridUnits(1) }));
+    expect(await applyDesignCall(card, createCqrsMutations(commandBus))).toMatchObject({
+      outcome: 'refused',
+    });
+    expect(useDesignerStore.getState().params.width).toBe(1);
+  });
+
+  it('counts the bins of its variants for a change that keeps the size', async () => {
+    const params = useDesignerStore.getState().params;
+    const variant = await saveDesign({
+      name: 'Variant',
+      params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+      variantOf: designId('d1'),
+    });
+    if (!isOk(variant)) throw new Error('no variant');
+    const parent = await saveDesign({
+      id: designId('d1'),
+      name: 'Screw bin',
+      params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+    });
+    if (!isOk(parent)) throw new Error('no parent');
+    useLayoutStore.setState({
+      layout: createTestLayout({
+        bins: [createTestBin({ id: binId('v'), linkedDesignId: variant.value.id })],
+      }),
+    });
+    const card = await prepared(call([{ path: 'label.enabled', value: true }]));
+    expect((card.data as DesignCallData).plan).toMatchObject({ variantBins: 1, resize: 0 });
+  });
+});
+
+describe('a new compartment grid', () => {
+  it('builds a fresh grid as the grid buttons do, with the labels carried by position', async () => {
+    const store = useDesignerStore.getState();
+    store.setParams({
+      width: 2,
+      depth: 2,
+      compartments: {
+        ...store.params.compartments,
+        cols: 2,
+        rows: 2,
+        cells: [0, 1, 2, 3],
+        compartmentTexts: ['a', 'b', 'c', 'd'],
+      },
+    });
+    const card = await prepared(call([{ path: 'compartments.cols', value: 1 }]));
+    expect(card.settled).toBeUndefined();
+    await applyDesignCall(card, createCqrsMutations(commandBus));
+    expect(useDesignerStore.getState().params.compartments).toMatchObject({
+      cols: 1,
+      rows: 2,
+      cells: [0, 1],
+      compartmentTexts: ['a', 'c'],
+    });
+  });
+
+  it('refuses a label longer than cloud sync takes', async () => {
+    const card = await prepared(
+      call([{ path: 'compartments.compartmentTexts', value: ['x'.repeat(60)] }])
+    );
+    expect(card.settled).toMatchObject({ outcome: 'refused' });
+  });
+});
+
+describe('untrusted numbers', () => {
+  it('refuses a huge compartment grid at once, before anything builds it', async () => {
+    const started = cpuTimeMs();
+    const card = await prepared(call([{ path: 'compartments.cols', value: 100_000_000 }]));
+    expect(card.settled).toMatchObject({ outcome: 'refused', path: 'compartments.cols' });
+    expect(cpuTimeMs() - started).toBeLessThan(timeBudget(1_000));
+  });
+
+  it('refuses a huge footprint before a custom shape resizes to it', async () => {
+    const store = useDesignerStore.getState();
+    store.setParams({ width: 2, depth: 2 });
+    store.setCellMask({
+      cols: 4,
+      rows: 4,
+      cells: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0],
+    });
+    const started = cpuTimeMs();
+    const card = await prepared(call([{ path: 'width', value: 100_000_000 }]));
+    expect(card.settled).toMatchObject({ outcome: 'refused', path: 'width' });
+    expect(cpuTimeMs() - started).toBeLessThan(timeBudget(1_000));
+  });
+});
+
+describe('a new design that goes into the open design', () => {
+  const tray = (extra: object = {}): BrowserCall =>
+    call(
+      [
+        { path: 'width', value: 2 },
+        { path: 'depth', value: 3 },
+      ],
+      { target: 'new', name: 'Silverware tray', ...extra }
+    );
+  const alternative = (card: PreparedCall): PreparedCall => ({ ...card, alternative: true });
+
+  it('offers the open design, with the plan of its linked bins', async () => {
+    useLayoutStore.setState({ layout: createTestLayout({ bins: [linked('a', 0)] }) });
+    const card = await prepared(tray());
+    expect((card.data as DesignCallData).into).toEqual({
+      designId: 'd1',
+      session: useDesignerStore.getState().designSession,
+      name: 'Screw bin',
+      plan: { resize: 1, locked: 0, unlink: 0, variantBins: 0, collab: false },
+    });
+  });
+
+  it('offers nothing for more designs, a variant, or an open item that is not a bin', async () => {
+    const more = await prepared(
+      tray({ more: [{ name: 'Second', set: [{ path: 'width', value: 3 }] }] })
+    );
+    expect((more.data as DesignCallData).into).toBeUndefined();
+
+    useDesignerStore.setState({ itemKind: 'toolRack' });
+    expect(((await prepared(tray())).data as DesignCallData).into).toBeUndefined();
+    useDesignerStore.setState({ itemKind: 'bin' });
+
+    const params = useDesignerStore.getState().params;
+    const parent = await saveDesign({
+      name: 'Parent',
+      params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+    });
+    if (!isOk(parent)) throw new Error('no parent');
+    const variant = await saveDesign({
+      name: 'Variant',
+      params,
+      thumbnail: null,
+      exportFileNameConfig: null,
+      variantOf: parent.value.id,
+    });
+    if (!isOk(variant)) throw new Error('no variant');
+    useDesignerStore.setState({ currentDesignId: variant.value.id });
+    expect(((await prepared(tray())).data as DesignCallData).into).toBeUndefined();
+  });
+
+  it('writes the new design whole into the open design, as one step that Undo reverts', async () => {
+    useLayoutStore.setState({ layout: createTestLayout({ bins: [linked('a', 0)] }) });
+    const config = useDesignerStore.getState().params.cutoutConfig;
+    useDesignerStore.getState().setParams({
+      wallThickness: 2,
+      cutoutConfig: { ...config, fillReference: 'floor', topOffset: 5 },
+    });
+    useDesignerStore.setState({ history: { past: [], future: [] } });
+    const before = useDesignerStore.getState().params;
+    const browser = tray();
+    const proposed = prepareDesignChanges(null, browser.input, DESIGN_RULES);
+    if (proposed.kind !== 'preview') throw new Error('refused');
+    const card = await prepared(browser);
+
+    const result = await applyDesignCall(alternative(card), createCqrsMutations(commandBus));
+    expect(result).toEqual({
+      outcome: 'applied',
+      created: false,
+      replaced: true,
+      resized: 1,
+      unlinked: 0,
+      findings: [],
+    });
+    const state = useDesignerStore.getState();
+    // The bin that the card showed.
+    expect(state.params).toEqual(proposed.params);
+    expect(state).toMatchObject({ currentDesignId: 'd1', designName: 'Screw bin' });
+    expect(window.location.pathname).not.toBe('/designer');
+    expect(state.history.past).toHaveLength(1);
+    expect(useLayoutStore.getState().layout.bins[0]).toMatchObject({
+      width: gridUnits(2),
+      depth: gridUnits(3),
+    });
+
+    designOwner.undo(card.id);
+    expect(useDesignerStore.getState().params).toEqual(before);
+    expect(useLayoutStore.getState().layout.bins[0]).toMatchObject({ width: gridUnits(1) });
+  });
+
+  it('offers and writes nothing where the open design keeps other units than the card shows', async () => {
+    const { gridUnitMmY, heightUnitMm, base } = useDesignerStore.getState().params;
+    try {
+      useDesignerStore.getState().setParams({ gridUnitMmY: 22 });
+      expect(((await prepared(tray())).data as DesignCallData).into).toBeUndefined();
+
+      useDesignerStore.getState().setParams({ gridUnitMmY });
+      // A stackable lid reads the low profile also on a bin without sockets.
+      useDesignerStore.getState().setParams({ base: { ...base, lowProfile: true } });
+      const flat = await prepared(tray({ set: [{ path: 'base.style', value: 'flat' }] }));
+      expect((flat.data as DesignCallData).into).toBeUndefined();
+      useDesignerStore.getState().setParams({ base });
+
+      const card = await prepared(tray());
+      expect((card.data as DesignCallData).into).toBeDefined();
+      useDesignerStore.getState().setParams({ heightUnitMm: 6 });
+      const result = await applyDesignCall(alternative(card), createCqrsMutations(commandBus));
+      expect(result).toMatchObject({ outcome: 'refused' });
+      expect(JSON.stringify(result)).toContain('other grid, height, magnet or nozzle settings');
+      expect(useDesignerStore.getState().params).toMatchObject({ width: 1, heightUnitMm: 6 });
+    } finally {
+      useDesignerStore.getState().setParams({ gridUnitMmY, heightUnitMm, base });
+    }
+  });
+
+  it('offers the open design where it stores a default that the proposal leaves unset', async () => {
+    const browser = tray();
+    const proposed = prepareDesignChanges(null, browser.input, DESIGN_RULES);
+    if (proposed.kind !== 'preview') throw new Error('refused');
+    expect(proposed.params.magnetAnchor).toBeUndefined();
+    const { magnetAnchor } = useDesignerStore.getState().params;
+    try {
+      useDesignerStore.getState().setParams({ magnetAnchor: 'edge' });
+      const card = await prepared(browser);
+      expect((card.data as DesignCallData).into).toBeDefined();
+      const result = await applyDesignCall(alternative(card), createCqrsMutations(commandBus));
+      expect(result).toMatchObject({ outcome: 'applied', replaced: true });
+      expect(useDesignerStore.getState().params).toMatchObject({ width: 2, magnetAnchor: 'edge' });
+    } finally {
+      useDesignerStore.getState().setParams({ magnetAnchor });
+    }
+  });
+
+  it('sets the designer up for the new design as a load does, and Undo puts it back', async () => {
+    const memory = { bodyType: 'solid', cleared: [] };
+    useDesignerStore.setState((state) => {
+      state.ui.bodyTypeMemory = memory;
+      state.ui.shapeEditorOpen = true;
+      state.ui.halfGridMode = false;
+    });
+    useDesignerStore.setState({ history: { past: [], future: [] } });
+    const card = await prepared(
+      call(
+        [
+          { path: 'width', value: 1.5 },
+          { path: 'depth', value: 3 },
+          { path: 'style', value: 'solid' },
+        ],
+        { target: 'new', name: 'Half tray', pockets: [{ path: 'new.1', value: tape }] }
+      )
+    );
+    const result = await applyDesignCall(alternative(card), createCqrsMutations(commandBus));
+    // The counts would compare the pockets with a new design, not with the ones replaced.
+    expect(result).toMatchObject({ outcome: 'applied', replaced: true });
+    expect(result).not.toHaveProperty('pockets');
+    expect(useDesignerStore.getState().params.cutouts).toHaveLength(1);
+    expect(useDesignerStore.getState().ui).toMatchObject({
+      halfGridMode: true,
+      shapeEditorOpen: false,
+      bodyTypeMemory: null,
+    });
+
+    designOwner.undo(card.id);
+    expect(useDesignerStore.getState().ui).toMatchObject({
+      halfGridMode: false,
+      bodyTypeMemory: memory,
+    });
+  });
+
+  it('refuses when the reader opened another design, or the linked bins changed', async () => {
+    const card = await prepared(tray());
+    useDesignerStore.setState({ currentDesignId: 'd2' });
+    expect(await applyDesignCall(alternative(card), createCqrsMutations(commandBus))).toMatchObject(
+      { outcome: 'refused' }
+    );
+    useDesignerStore.setState({ currentDesignId: 'd1' });
+
+    useLayoutStore.setState({ layout: createTestLayout({ bins: [linked('a', 0)] }) });
+    const result = await applyDesignCall(alternative(card), createCqrsMutations(commandBus));
+    expect(result).toMatchObject({ outcome: 'refused' });
+    expect(JSON.stringify(result)).toContain('placed bins');
+    expect(useDesignerStore.getState().params.width).toBe(1);
+  });
+});

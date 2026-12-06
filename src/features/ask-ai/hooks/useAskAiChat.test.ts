@@ -1,0 +1,467 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { renderHook } from '@testing-library/react';
+import type { Exchange, PreparedCall } from '@/agent/client/session';
+import type { AppliedBuild } from '@/agent/contract/designScreen';
+import { useLayoutStore, useLibraryStore, useSettingsStore } from '@/core/store';
+import { layoutId } from '@/core/types';
+import { createTestLayout, resetAllStores } from '@/test/testUtils';
+import type { ChatBridge, ChatSnapshot } from '../utils/askAiChat';
+import type * as AskAiChat from '../utils/askAiChat';
+import { undoStepOf, useAskAiDecisions } from '../store/askAiDecisions';
+import { useAskAiPrefs } from '../store/askAiPrefs';
+import { readPhotoOutlines } from '../utils/photoTrace';
+import { useChatBridge } from './useAskAiChat';
+
+const held = vi.hoisted(() => ({
+  bridge: null as unknown,
+  chat: null as unknown,
+  gone: new Map<unknown, AbortController>(),
+}));
+// One signal for each photo, as the chat gives for a photo that it holds.
+const goneFor = (photo: unknown): AbortSignal => {
+  const leaves = held.gone.get(photo) ?? new AbortController();
+  held.gone.set(photo, leaves);
+  return leaves.signal;
+};
+const leave = (photo: unknown): void => held.gone.get(photo)?.abort();
+
+vi.mock('../utils/askAiChat', async (original) => {
+  const actual = await original<typeof AskAiChat>();
+  return {
+    ...actual,
+    setChatBridge: (bridge: unknown) => {
+      held.bridge = bridge;
+    },
+    chatSnapshot: () => (held.chat as ChatSnapshot | null) ?? actual.chatSnapshot(),
+    photoGone: (photo: unknown) => goneFor(photo),
+  };
+});
+vi.mock('../utils/photoTrace', () => ({
+  readPhotoOutlines: vi.fn(() => Promise.resolve({ photo: null, missing: 'noTool' })),
+}));
+
+const live = new AbortController().signal;
+
+const addBin: PreparedCall = {
+  id: 'toolu_add',
+  kind: 'change',
+  title: 'Add a bin',
+  preview: null,
+  data: {
+    input: {
+      summary: 'Add a bin',
+      ops: [{ op: 'addBin', layer: { id: 'layer1' }, x: 0, y: 0, width: 1, depth: 1, height: 3 }],
+    },
+    layoutId: 'desk',
+  },
+  unavailable: false,
+};
+
+beforeEach(() => {
+  resetAllStores();
+  held.chat = null;
+  useAskAiDecisions.setState({ decisions: {} });
+  useLayoutStore.setState({ layout: createTestLayout(), activeLayoutId: layoutId('desk') });
+});
+
+describe('the chat bridge', () => {
+  it('ends the grid preview of a layout change before Apply writes it', async () => {
+    const binsAtClear: number[] = [];
+    const adapter = {
+      place: () => 'app/layout',
+      openDesign: () => null,
+      clearPreview: vi.fn(() => {
+        binsAtClear.push(useLayoutStore.getState().layout.bins.length);
+      }),
+    };
+    renderHook(() => useChatBridge(adapter));
+    const result = await (held.bridge as ChatBridge).apply(addBin, live);
+    expect(result).toMatchObject({ outcome: 'applied' });
+    expect(useLayoutStore.getState().layout.bins).toHaveLength(1);
+    expect(binsAtClear).toEqual([0]);
+    expect(useAskAiDecisions.getState().decisions.toolu_add).toMatchObject({ outcome: 'applied' });
+  });
+
+  it('gives a change set that alters nothing no Undo, not the one of the edit before it', async () => {
+    renderHook(() => useChatBridge({ place: () => 'app/layout', openDesign: () => null }));
+    const bridge = held.bridge as ChatBridge;
+    const { layout } = useLayoutStore.getState();
+    await bridge.apply(addBin, live);
+    expect(undoStepOf('toolu_add')).toEqual(layout);
+
+    const { width, depth } = layout.drawer;
+    const result = await bridge.apply(
+      {
+        ...addBin,
+        id: 'toolu_same',
+        data: {
+          input: { summary: 'Same size', ops: [{ op: 'setGridSize', width, depth }] },
+          layoutId: 'desk',
+        },
+      },
+      live
+    );
+
+    expect(result).toMatchObject({ outcome: 'applied' });
+    expect(undoStepOf('toolu_same')).toBeUndefined();
+  });
+
+  it('keeps the settings of an applied design change for its Applied row', async () => {
+    const taller: PreparedCall = {
+      id: 'toolu_tall',
+      kind: 'change',
+      title: 'Taller',
+      preview: null,
+      data: {
+        tool: 'design',
+        input: {},
+        target: 'open',
+        designId: 'x',
+        name: null,
+        changes: [{ path: 'height', from: 3, to: 6 }],
+        plan: null,
+      },
+      unavailable: false,
+    };
+    const adapter = {
+      place: () => 'app/designer',
+      openDesign: () => null,
+      applyChange: vi.fn(() => Promise.resolve({ outcome: 'applied' })),
+    };
+    renderHook(() => useChatBridge(adapter));
+    await (held.bridge as ChatBridge).apply(taller, live);
+    expect(useAskAiDecisions.getState().decisions.toolu_tall?.rows).toMatchObject({
+      tool: 'designer',
+      groups: [{ rows: [{ path: 'height', label: 'Height', from: '3', to: '6' }] }],
+    });
+  });
+
+  it('records an applied design change before its result waits for the build', async () => {
+    const taller = { ...addBin, id: 'toolu_built', data: { tool: 'design', input: {} } };
+    let built: (build: AppliedBuild) => void = () => undefined;
+    const appliedBuild = vi.fn(
+      (_call: PreparedCall, _signal: AbortSignal) =>
+        new Promise<AppliedBuild>((resolve) => {
+          built = resolve;
+        })
+    );
+    const adapter = {
+      place: () => 'app/designer',
+      openDesign: () => null,
+      applyChange: vi.fn(() =>
+        Promise.resolve({ outcome: 'applied', created: false, resized: 0, unlinked: 0 })
+      ),
+      appliedBuild,
+    };
+    renderHook(() => useChatBridge(adapter));
+    const stop = new AbortController();
+    const result = (held.bridge as ChatBridge).apply(taller, stop.signal);
+    await vi.waitFor(() => expect(appliedBuild).toHaveBeenCalled());
+    expect(appliedBuild.mock.calls[0][1]).toBe(stop.signal);
+    expect(useAskAiDecisions.getState().decisions.toolu_built).toMatchObject({
+      outcome: 'applied',
+    });
+    const build: AppliedBuild = { state: 'built', failure: null, warnings: [], moreWarnings: 0 };
+    built(build);
+    await expect(result).resolves.toEqual({
+      outcome: 'applied',
+      created: false,
+      resized: 0,
+      unlinked: 0,
+      build,
+    });
+  });
+
+  it('waits for no build after a design change that did not apply', async () => {
+    const appliedBuild = vi.fn();
+    const refused = { outcome: 'refused', path: null, reason: 'No.' };
+    const adapter = {
+      place: () => 'app/designer',
+      openDesign: () => null,
+      applyChange: vi.fn(() => Promise.resolve(refused)),
+      appliedBuild,
+    };
+    renderHook(() => useChatBridge(adapter));
+    const call = { ...addBin, id: 'toolu_no', data: { tool: 'design', input: {} } };
+    await expect((held.bridge as ChatBridge).apply(call, live)).resolves.toEqual(refused);
+    expect(appliedBuild).not.toHaveBeenCalled();
+  });
+
+  it('opens the export window through the designer, with a row that marks no Apply', async () => {
+    const opened = {
+      outcome: 'opened',
+      kind: 'design',
+      name: 'Screw bin',
+      format: 'stl',
+      split: null,
+    };
+    useAskAiPrefs.setState({ appliedOnce: false });
+    const appliedBuild = vi.fn();
+    const adapter = {
+      place: () => 'app/designer',
+      openDesign: () => null,
+      applyChange: vi.fn(() => Promise.resolve(opened)),
+      appliedBuild,
+    };
+    renderHook(() => useChatBridge(adapter));
+    const call = {
+      ...addBin,
+      id: 'toolu_export',
+      title: 'Export Screw bin',
+      data: { tool: 'export', input: {}, designId: 'x', session: 1, export: null },
+    };
+    await expect((held.bridge as ChatBridge).apply(call, live)).resolves.toEqual(opened);
+    expect(adapter.applyChange).toHaveBeenCalledOnce();
+    expect(adapter.applyChange).toHaveBeenCalledWith(call, expect.anything(), live);
+    expect(appliedBuild).not.toHaveBeenCalled();
+    expect(useAskAiDecisions.getState().decisions.toolu_export).toEqual({
+      outcome: 'applied',
+      summary: 'Export Screw bin',
+      tool: 'export',
+    });
+    expect(useAskAiPrefs.getState().appliedOnce).toBe(false);
+  });
+
+  it('traces the newest photo that the chat holds, also one behind the divider', async () => {
+    const photo = { data: '/9j/', width: 640, height: 480 };
+    const older = { ...photo, width: 320 };
+    const asked = (sent?: typeof photo): Exchange => ({ photo: sent }) as Exchange;
+    const chat = (earlier: Exchange[], exchanges: Exchange[]): unknown => ({ earlier, exchanges });
+    const adapter = { place: () => 'app/designer/cutouts', openDesign: () => null };
+    renderHook(() => useChatBridge(adapter));
+    const read = () =>
+      (held.bridge as ChatBridge).prepareCalls(
+        [{ id: 'p', name: 'read_photo_outlines', input: {} }],
+        new AbortController().signal
+      );
+
+    // The trace's signal joins its photo's departure with Stop's, so each trace
+    // checks that it follows its own photo's departure, and no earlier photo's.
+    const follows: (boolean | undefined)[] = [];
+    vi.mocked(readPhotoOutlines).mockImplementation((sent, signal) => {
+      const before = signal?.aborted;
+      leave(sent);
+      follows.push(signal === undefined ? undefined : before === false && signal.aborted);
+      return Promise.resolve({ photo: null, missing: 'noTool' });
+    });
+
+    held.chat = chat([asked(older)], [asked(photo), asked()]);
+    await read();
+    held.chat = chat([asked(older)], [asked()]);
+    await read();
+    held.chat = chat([], [asked()]);
+    await read();
+
+    const calls = vi.mocked(readPhotoOutlines).mock.calls;
+    expect(calls.map(([sent]) => sent)).toEqual([photo, older, null]);
+    expect(follows).toEqual([true, true, undefined]);
+    expect(calls[2][1]).toBeUndefined();
+    vi.mocked(readPhotoOutlines).mockImplementation(() =>
+      Promise.resolve({ photo: null, missing: 'noTool' })
+    );
+  });
+});
+
+describe('a change for a tool that is not on screen', () => {
+  const layoutAdapter = { place: () => 'app/layout', openDesign: () => null };
+  const design = {
+    id: 'toolu_d',
+    name: 'propose_design_changes',
+    input: { summary: 'A bin', target: 'new' },
+  };
+  const card: PreparedCall = {
+    id: 'toolu_d',
+    kind: 'change',
+    title: 'A bin',
+    preview: null,
+    data: { tool: 'design' },
+    unavailable: false,
+  };
+  const prepare = (calls: Parameters<ChatBridge['prepareCalls']>[0]) =>
+    (held.bridge as ChatBridge).prepareCalls(calls, new AbortController().signal);
+
+  it('opens the bin designer for a new design from the layout editor, and prepares it there', async () => {
+    const order: string[] = [];
+    const designer = {
+      place: () => 'app/designer',
+      openDesign: () => null,
+      prepareChange: vi.fn(() => {
+        order.push('prepare');
+        return Promise.resolve(card);
+      }),
+    };
+    const openTool = vi.fn((tool: string) => {
+      order.push(`open ${tool}`);
+      return Promise.resolve(designer);
+    });
+    renderHook(() => useChatBridge(layoutAdapter, 'layout', openTool));
+
+    expect(await prepare([design])).toEqual([card]);
+    expect(order).toEqual(['open designer', 'prepare']);
+  });
+
+  it('opens the layout editor for a layout change from the bin designer', async () => {
+    const openTool = vi.fn(() => Promise.resolve(layoutAdapter));
+    const designer = { place: () => 'app/designer', openDesign: () => null };
+    renderHook(() => useChatBridge(designer, 'designer', openTool));
+
+    const [prepared] = await prepare([
+      { id: 'toolu_add', name: 'propose_changes', input: addBin.data },
+    ]);
+    expect(openTool).toHaveBeenCalledWith('layout');
+    expect(prepared.kind).toBe('change');
+  });
+
+  it('stays in the tool for a change of that tool, for a read, and for changes that the app refuses', async () => {
+    const openTool = vi.fn(() => Promise.resolve(layoutAdapter));
+    renderHook(() => useChatBridge(layoutAdapter, 'layout', openTool));
+
+    await prepare([{ id: 'a', name: 'propose_changes', input: {} }]);
+    await prepare([{ id: 'r', name: 'read_my_design', input: {} }]);
+    await prepare([design, { ...design, id: 'toolu_e' }]);
+    await prepare([design, { id: 'a', name: 'propose_changes', input: {} }]);
+    await prepare([{ ...design, input: { summary: 'Taller', target: 'open' } }]);
+    await prepare([{ id: 'p', name: 'propose_cutout_changes', input: {} }]);
+    await prepare([
+      {
+        id: 'toolu_look',
+        name: 'propose_appearance_changes',
+        input: { summary: 'Light', set: [{ path: 'theme', value: 'light' }] },
+      },
+    ]);
+    expect(openTool).not.toHaveBeenCalled();
+  });
+
+  it('applies an appearance change from any tool, and keeps a decision with its own Undo', async () => {
+    useSettingsStore.getState().updateSetting('theme', 'dark');
+    const designer = { place: () => 'app/designer', openDesign: () => null };
+    renderHook(() => useChatBridge(designer, 'designer'));
+    const [card] = await prepare([
+      {
+        id: 'toolu_look',
+        name: 'propose_appearance_changes',
+        input: { summary: 'Light', set: [{ path: 'theme', value: 'light' }] },
+      },
+    ]);
+    const result = await (held.bridge as ChatBridge).apply(card, live);
+    expect(result).toEqual({ outcome: 'applied' });
+    expect(useSettingsStore.getState().settings.theme).toBe('light');
+    expect(useAskAiDecisions.getState().decisions.toolu_look).toMatchObject({
+      outcome: 'applied',
+      tool: 'appearance',
+    });
+    useSettingsStore.getState().resetSettingKeys(['theme']);
+  });
+
+  it('renames a layout from any tool, opens no tool, and keeps a decision with its own Undo', async () => {
+    const library = useLibraryStore.getState().library;
+    const desk = library.entries[0];
+    useLibraryStore.setState({
+      library: { ...library, entries: [{ ...desk, id: layoutId('desk'), name: 'Desk' }] },
+    });
+    const designer = { place: () => 'app/designer', openDesign: () => null };
+    const openTool = vi.fn(() => Promise.resolve(layoutAdapter));
+    renderHook(() => useChatBridge(designer, 'designer', openTool));
+    const [card] = await prepare([
+      {
+        id: 'toolu_name',
+        name: 'rename_item',
+        input: { kind: 'layout', id: 'desk', name: 'Garage drawer' },
+      },
+    ]);
+    expect(openTool).not.toHaveBeenCalled();
+    const result = await (held.bridge as ChatBridge).apply(card, live);
+    expect(result).toEqual({
+      outcome: 'applied',
+      kind: 'layout',
+      from: 'Desk',
+      to: 'Garage drawer',
+    });
+    expect(useLibraryStore.getState().library.entries[0].name).toBe('Garage drawer');
+    expect(useLayoutStore.getState().layout.name).toBe('Garage drawer');
+    expect(useAskAiDecisions.getState().decisions.toolu_name).toMatchObject({
+      outcome: 'applied',
+      tool: 'rename',
+    });
+  });
+
+  it('shows the card that asks for the tool when the tool does not open', async () => {
+    for (const openTool of [
+      vi.fn(() => Promise.resolve(null)),
+      vi.fn(() => Promise.reject(new Error('offline'))),
+    ]) {
+      renderHook(() => useChatBridge(layoutAdapter, 'layout', openTool));
+      const [prepared] = await prepare([design]);
+      expect(openTool).toHaveBeenCalledWith('designer');
+      expect(prepared).toMatchObject({ id: 'toolu_d', kind: 'change', unavailable: true });
+    }
+  });
+
+  it('reads the open design of the tool that the reader asked from', async () => {
+    const open = { id: 'd1', name: 'Tray' };
+    const designer = { place: () => 'app/designer', openDesign: vi.fn(() => open) };
+    const openTool = vi.fn(() => Promise.resolve(layoutAdapter));
+    renderHook(() => useChatBridge(designer, 'designer', openTool));
+
+    await prepare([
+      { id: 'r', name: 'read_my_design', input: {} },
+      { id: 'a', name: 'propose_changes', input: {} },
+    ]);
+    expect(openTool).toHaveBeenCalledWith('layout');
+    expect(designer.openDesign).toHaveBeenCalled();
+  });
+
+  it('waits for the code of the tool that the reader asked from, also when a change opens another tool', async () => {
+    const library = useLibraryStore.getState().library;
+    const desk = { ...library.entries[0], id: layoutId('desk'), name: 'Desk' };
+    useLibraryStore.setState({ library: { ...library, entries: [desk] } });
+    const screen = { findings: [] };
+    let loaded = false;
+    let finish: () => void = () => undefined;
+    const loading = new Promise<void>((resolve) => {
+      finish = resolve;
+    }).then(() => {
+      loaded = true;
+    });
+    const layout = {
+      ...layoutAdapter,
+      ready: () => loading,
+      layoutScreen: () => (loaded ? screen : null),
+    };
+    const designer = {
+      place: () => 'app/designer',
+      openDesign: () => null,
+      prepareChange: () => Promise.resolve(card),
+    };
+    renderHook(() => useChatBridge(layout, 'layout', () => Promise.resolve(designer)));
+
+    const pending = prepare([{ id: 'r', name: 'read_my_layout', input: {} }, design]);
+    // A task later, a read that did not wait has run.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    finish();
+    const [read, change] = await pending;
+    expect(read?.data).toMatchObject({ screen });
+    expect(change).toEqual(card);
+  });
+});
+
+describe('the screen of the tool', () => {
+  it("starts to load the tool's code as the panel opens, and reads its screen with the layout", async () => {
+    const library = useLibraryStore.getState().library;
+    const desk = { ...library.entries[0], id: layoutId('desk'), name: 'Desk' };
+    useLibraryStore.setState({ library: { ...library, entries: [desk] } });
+    const screen = { findings: [] };
+    const ready = vi.fn(() => Promise.resolve());
+    const layoutScreen = vi.fn(() => screen);
+    const layout = { place: () => 'app/layout', openDesign: () => null, ready, layoutScreen };
+    renderHook(() => useChatBridge(layout, 'layout'));
+    expect(ready).toHaveBeenCalledTimes(1);
+
+    const [read] = await (held.bridge as ChatBridge).prepareCalls(
+      [{ id: 'r', name: 'read_my_layout', input: {} }],
+      new AbortController().signal
+    );
+    expect(read?.data).toMatchObject({ screen });
+  });
+});

@@ -1,0 +1,460 @@
+import { describe, expect, it } from 'vitest';
+import * as contract from '@/agent/contract';
+import {
+  answerText,
+  appliedChanges,
+  changeCalls,
+  changedLayout,
+  condensed,
+  restarted,
+  hasToolCall,
+  isPlanView,
+  loadConversation,
+  messageText,
+  saveConversation,
+  withTurn,
+  withoutLastTurn,
+  sharedData,
+  askShares,
+  newConversation,
+} from './history';
+import type { StoredTurn } from './history';
+
+const KEY = 'gridfinity-docs:ask-ai';
+
+function memory(): Storage {
+  const data = new Map<string, string>();
+  return {
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => void data.set(key, value),
+    removeItem: (key) => void data.delete(key),
+    clear: () => data.clear(),
+    key: () => null,
+    length: 0,
+  };
+}
+
+const turn = (question: string): StoredTurn => ({
+  question,
+  page: '/layouts/layers',
+  locale: 'en',
+  signature: 'a'.repeat(64),
+  messages: [
+    [{ type: 'thinking', thinking: '', signature: 's' }],
+    [
+      { type: 'text', text: 'Yes.' },
+      { type: 'text', text: ' Two.' },
+    ],
+  ],
+});
+
+describe('askShares', () => {
+  const empty = newConversation(() => 'session-1');
+  const named = {
+    name: 'check',
+    mode: 'layout',
+    findings: [{ code: 'binsInStash', severity: 'warning', count: 1, names: ['Spare'] }],
+  };
+
+  it('shares for its own photo or named /check, or for anything that goes back with it', () => {
+    expect(askShares(empty, [], undefined, undefined)).toBe(false);
+    expect(askShares(empty, [], undefined, { data: 'x' })).toBe(true);
+    expect(askShares(empty, [], named, undefined)).toBe(true);
+    expect(askShares(empty, [{ personal: true }], undefined, undefined)).toBe(true);
+    const sharedTurn = {
+      ...empty,
+      turns: [
+        { question: 'Q?', page: '/', locale: 'en', messages: [], signature: 's', personal: true },
+      ],
+    };
+    expect(askShares(sharedTurn as typeof empty, [], undefined, undefined)).toBe(true);
+    const summarized = { ...empty, summary: { text: 'S', signature: 's', shared: true } };
+    expect(askShares(summarized as typeof empty, [], undefined, undefined)).toBe(true);
+  });
+});
+
+describe('sharedData', () => {
+  it("counts a turn whose /check findings name the reader's things", () => {
+    const named = {
+      name: 'check',
+      mode: 'layout',
+      findings: [{ code: 'binsInStash', severity: 'warning', count: 1, names: ['Spare'] }],
+    };
+    expect(sharedData({ command: named })).toBe(true);
+    expect(sharedData({ command: { ...named, findings: [] } })).toBe(false);
+    expect(sharedData({})).toBe(false);
+  });
+
+  it('counts a turn that the reader sent a photo with, as its signed note says', () => {
+    expect(sharedData({ photo: { sha256: 'a'.repeat(64), width: 640, height: 480 } })).toBe(true);
+  });
+});
+
+describe('the conversation store', () => {
+  it('starts a new chat when nothing is stored, or the entry is broken', () => {
+    const storage = memory();
+    expect(loadConversation(storage, KEY, () => 'id-1')).toEqual({ sessionId: 'id-1', turns: [] });
+    storage.setItem(KEY, '{not json');
+    expect(loadConversation(storage, KEY, () => 'id-2').sessionId).toBe('id-2');
+  });
+
+  it('keeps the chat through a reload, and drops a turn that lost its fields', () => {
+    const storage = memory();
+    saveConversation(storage, KEY, {
+      sessionId: 'id-1',
+      turns: [turn('A?'), { question: 'B?' } as never],
+    });
+    expect(loadConversation(storage, KEY, () => 'new').turns.map((t) => t.question)).toEqual([
+      'A?',
+    ]);
+  });
+
+  it('keeps the screen hint of a turn through a reload, and drops a turn whose hint is not a string', () => {
+    const storage = memory();
+    saveConversation(storage, KEY, {
+      sessionId: 'id-1',
+      turns: [
+        { ...turn('A?'), onScreen: 'warnings' },
+        { ...turn('B?'), onScreen: 5 },
+      ],
+    });
+    const { turns } = loadConversation(storage, KEY, () => 'new');
+    expect(turns.map((t) => [t.question, t.onScreen])).toEqual([['A?', 'warnings']]);
+  });
+
+  it('keeps every turn, since only its size limits a chat, and drops the last one for a retry', () => {
+    let chat = { sessionId: 'id', turns: [] as readonly StoredTurn[] };
+    for (let i = 0; i < 30; i++) chat = withTurn(chat, turn(`Q${i}?`));
+    expect(chat.turns).toHaveLength(30);
+    expect(chat.turns[0]?.question).toBe('Q0?');
+    expect(withoutLastTurn(chat).turns.at(-1)?.question).toBe('Q28?');
+  });
+
+  it('keeps the summary, the condensed messages and the size through a reload', () => {
+    const storage = memory();
+    const plans = {
+      '0a1b2c3d': {
+        handle: '0a1b2c3d',
+        title: 'Screws',
+        grid: { width: 2, depth: 1 },
+        bins: [],
+        stashed: [],
+        link: 'https://gridfinitylayouttool.com/#plan=v1.abc',
+      },
+    };
+    const summary = {
+      text: 'A 412 x 318 mm drawer.',
+      tokens: 30_000,
+      signature: 'd'.repeat(64),
+      shared: true,
+    };
+    const size = { used: 84_000, budget: 200_000, bodyLimit: 524_288 };
+    const chat = {
+      sessionId: 'id-1',
+      summary,
+      turns: [{ ...turn('B?'), v: 2, compact: true as const, tokens: 84_000 }],
+      earlier: [{ question: 'A?', page: 'app/layout', text: 'Yes.', plans }],
+      size,
+    };
+    saveConversation(storage, KEY, chat);
+    expect(loadConversation(storage, KEY, () => 'new')).toEqual(chat);
+    storage.setItem(
+      KEY,
+      JSON.stringify({
+        sessionId: 'id-2',
+        turns: [{ ...turn('C?'), tokens: 'many' }],
+        summary: { text: 'A bad count.', tokens: 'many', signature: 'd'.repeat(64) },
+        earlier: 'x',
+        size: { used: 1 },
+      })
+    );
+    expect(loadConversation(storage, KEY, () => 'new')).toEqual({ sessionId: 'id-2', turns: [] });
+    storage.setItem(
+      KEY,
+      JSON.stringify({
+        sessionId: 'id-3',
+        turns: [],
+        earlier: [
+          { question: 'A?', text: 'Yes.' },
+          { question: 'B?', page: 7, text: 'Yes.' },
+        ],
+      })
+    );
+    expect(loadConversation(storage, KEY, () => 'new').earlier).toEqual([
+      { question: 'A?', text: 'Yes.' },
+    ]);
+  });
+
+  it('condenses the chat: the summary, the kept turns signed again, and the rest for display', () => {
+    const signed = (q: string, i: number) => ({
+      ...turn(q),
+      signature: String(i).repeat(64),
+      traceId: `trace-${i}`,
+      ...(i === 0 ? { results: [{ callId: 'c', status: 'shared', data: {} }] } : {}),
+    });
+    const before = { sessionId: 'id', turns: ['A?', 'B?', 'C?', 'D?', 'E?', 'F?'].map(signed) };
+    const kept = ['C?', 'D?', 'E?', 'F?'].map((q) => ({
+      ...turn(q),
+      v: 2,
+      signature: 'e'.repeat(64),
+    }));
+    const size = { used: 30_000, budget: 200_000, bodyLimit: 524_288 };
+    const after = condensed(before, {
+      summary: { text: 'Summary.', tokens: 30_000, signature: 'f'.repeat(64) },
+      turns: kept,
+      size,
+    });
+    expect(after.summary).toEqual({
+      text: 'Summary.',
+      tokens: 30_000,
+      signature: 'f'.repeat(64),
+      shared: true,
+    });
+    // The server's copies, with this tab's own fields carried over.
+    expect(after.turns.map((t) => [t.question, t.signature, t.traceId])).toEqual([
+      ['C?', 'e'.repeat(64), 'trace-2'],
+      ['D?', 'e'.repeat(64), 'trace-3'],
+      ['E?', 'e'.repeat(64), 'trace-4'],
+      ['F?', 'e'.repeat(64), 'trace-5'],
+    ]);
+    // A? shared the reader's data, so it and every answer after it link only to this site.
+    expect(after.earlier).toEqual([
+      { question: 'A?', page: '/layouts/layers', text: 'Yes. Two.', personal: true },
+      { question: 'B?', page: '/layouts/layers', text: 'Yes. Two.', personal: true },
+    ]);
+    expect(after.size).toEqual(size);
+  });
+
+  it('restarts a chat that no longer verifies, and keeps its answers for display', () => {
+    const before = {
+      sessionId: 'id',
+      summary: { text: 'S.', signature: 'f'.repeat(64) },
+      turns: [turn('A?'), turn('B?')],
+      earlier: [{ question: 'Z?', text: 'Old.' }],
+    };
+    expect(restarted(before)).toEqual({
+      sessionId: 'id',
+      turns: [],
+      earlier: [
+        { question: 'Z?', text: 'Old.' },
+        { question: 'A?', page: '/layouts/layers', text: 'Yes. Two.' },
+        { question: 'B?', page: '/layouts/layers', text: 'Yes. Two.' },
+      ],
+    });
+  });
+
+  it('marks condensed answers that came after shared data, so they keep linking only to this site', () => {
+    const shared = { ...turn('A?'), results: [{ callId: 'c', status: 'shared', data: {} }] };
+    const chat = { sessionId: 'id', turns: [turn('Z?'), shared, turn('B?')] };
+    expect(restarted(chat).earlier).toEqual([
+      { question: 'Z?', page: '/layouts/layers', text: 'Yes. Two.' },
+      { question: 'A?', page: '/layouts/layers', text: 'Yes. Two.', personal: true },
+      { question: 'B?', page: '/layouts/layers', text: 'Yes. Two.', personal: true },
+    ]);
+    const storage = memory();
+    saveConversation(storage, KEY, restarted(chat));
+    expect(loadConversation(storage, KEY, () => 'new').earlier?.[2]).toMatchObject({
+      personal: true,
+    });
+    const afterSummary = {
+      sessionId: 'id',
+      summary: { text: 'S.', signature: 'f'.repeat(64), shared: true },
+      turns: [turn('C?')],
+    };
+    expect(restarted(afterSummary).earlier).toEqual([
+      { question: 'C?', page: '/layouts/layers', text: 'Yes. Two.', personal: true },
+    ]);
+  });
+
+  it('keeps a trace id through a reload, and drops one that is not a string', () => {
+    const storage = memory();
+    saveConversation(storage, KEY, {
+      sessionId: 'id-1',
+      turns: [{ ...turn('A?'), traceId: 'trace-1' }, { ...turn('B?'), traceId: 7 } as never],
+    });
+    expect(loadConversation(storage, KEY, () => 'new').turns.map((t) => t.traceId)).toEqual([
+      'trace-1',
+    ]);
+  });
+
+  it('keeps a plan through a reload, and drops a broken plan but not its turn', () => {
+    const plan = {
+      handle: '0a1b2c3d',
+      title: 'Screws',
+      grid: { width: 2, depth: 1 },
+      bins: [{ label: 'M3', x: 0, y: 0, width: 1, depth: 1, layer: 1, color: '#f87171' }],
+      stashed: [],
+      link: 'https://gridfinitylayouttool.com/#plan=v1.abc',
+    };
+    const storage = memory();
+    saveConversation(storage, KEY, {
+      sessionId: 'id-1',
+      turns: [
+        {
+          ...turn('A?'),
+          plans: {
+            [plan.handle]: plan,
+            old: { ...plan, bins: [{ label: 'M3' }] } as never,
+            bad: { ...plan, link: 'javascript:alert(1)' },
+            stash: { ...plan, stashed: [null] } as never,
+          },
+        },
+      ],
+    });
+    const [loaded] = loadConversation(storage, KEY, () => 'new').turns;
+    expect(loaded?.question).toBe('A?');
+    expect(loaded?.plans).toEqual({ [plan.handle]: plan });
+    expect(isPlanView(plan)).toBe(true);
+    expect(isPlanView({ ...plan, designBins: 2 })).toBe(true);
+    expect(isPlanView({ ...plan, designBins: 0 })).toBe(true);
+    for (const designBins of ['2', -1, 1.5, Number.NaN]) {
+      expect(isPlanView({ ...plan, designBins })).toBe(false);
+    }
+  });
+
+  it('tells a message with a tool call from an answer', () => {
+    expect(hasToolCall([{ type: 'text', text: 'Let me look.' }, { type: 'tool_use' }])).toBe(true);
+    expect(hasToolCall([{ type: 'text', text: 'Yes.' }])).toBe(false);
+    expect(hasToolCall('nope')).toBe(false);
+  });
+
+  it('reads the answer text from the last message', () => {
+    expect(answerText(turn('A?'))).toBe('Yes. Two.');
+  });
+
+  it('reads the text after the last tool call of one message, and nothing from other shapes', () => {
+    expect(
+      messageText([{ type: 'text', text: 'A' }, { type: 'tool_use' }, { type: 'text', text: 'B' }])
+    ).toBe('B');
+    expect(messageText([{ type: 'text', text: 'Let me look.' }, { type: 'tool_use' }])).toBe('');
+    expect(
+      messageText([
+        { type: 'text', text: 'A' },
+        { type: 'text', text: 'B' },
+      ])
+    ).toBe('AB');
+    expect(messageText('nope')).toBe('');
+  });
+});
+
+describe('the change sets of a stored turn', () => {
+  const call = (id: string, name: string): unknown => ({
+    type: 'tool_use',
+    id,
+    name,
+    input: { summary: `Set ${id}` },
+  });
+
+  it('lists a call of each change tool that the contract names', () => {
+    const names = Object.entries(contract)
+      .filter(([key]) => key.startsWith('PROPOSE_'))
+      .map(([, name]) => name as string);
+    expect(names).toHaveLength(5);
+    const messages = [names.map((name, index) => call(`toolu_${index}`, name))];
+    expect(changeCalls({ messages })).toEqual(
+      names.map((_, index) => ({ id: `toolu_${index}`, summary: `Set toolu_${index}` }))
+    );
+  });
+
+  it('lists a rename, with its new name for a summary, and what the reader did', () => {
+    const messages = [
+      [
+        {
+          type: 'tool_use',
+          id: 'toolu_n',
+          name: contract.RENAME_ITEM,
+          input: { kind: 'layout', id: 'desk', name: 'Garage drawer' },
+        },
+      ],
+    ];
+    const results = [
+      {
+        callId: 'toolu_n',
+        status: 'shared',
+        data: { outcome: 'applied', kind: 'layout', from: 'Desk', to: 'Garage drawer' },
+      },
+    ];
+    expect(changeCalls({ messages, results })).toEqual([
+      { id: 'toolu_n', summary: 'Garage drawer', decided: 'applied' },
+    ]);
+  });
+
+  it('lists an export, named by its design, as opened or not', () => {
+    const messages = [
+      [
+        { type: 'tool_use', id: 'toolu_e', name: contract.OPEN_EXPORT, input: { kind: 'design' } },
+        { type: 'tool_use', id: 'toolu_f', name: contract.OPEN_EXPORT, input: { kind: 'design' } },
+        { type: 'tool_use', id: 'toolu_g', name: contract.OPEN_EXPORT, input: { kind: 'design' } },
+      ],
+    ];
+    const results = [
+      {
+        callId: 'toolu_e',
+        status: 'shared',
+        data: { outcome: 'opened', kind: 'design', name: 'Screw bin', format: 'stl', split: null },
+      },
+      { callId: 'toolu_f', status: 'declined' },
+      { callId: 'toolu_g', status: 'shared', data: { outcome: 'refused', reason: 'No design.' } },
+    ];
+    expect(changeCalls({ messages, results })).toEqual([
+      { id: 'toolu_e', summary: 'Screw bin', decided: 'opened' },
+      { id: 'toolu_f', summary: '', decided: 'notOpened' },
+      { id: 'toolu_g', summary: '' },
+    ]);
+  });
+
+  it('leaves out a read, a call with no id, and blocks that are no tool call', () => {
+    const messages = [
+      [
+        { type: 'text', text: 'propose_changes' },
+        { type: 'tool_use', id: 'toolu_r', name: 'read_layout', input: {} },
+        { type: 'tool_use', name: 'propose_changes', input: { summary: 'No id' } },
+        { type: 'tool_use', id: 'toolu_c', name: 'propose_changes', input: null },
+      ],
+      'not a list',
+    ];
+    expect(changeCalls({ messages })).toEqual([{ id: 'toolu_c', summary: '' }]);
+  });
+
+  it('tells what the reader did with a set from the result of its own call only', () => {
+    const messages = [
+      [call('toolu_a', 'propose_changes'), call('toolu_b', 'propose_design_changes')],
+    ];
+    const decidedWith = (results: unknown[]): unknown[] =>
+      changeCalls({ messages, results }).map((change) => change.decided);
+    expect(decidedWith([{ callId: 'toolu_b', status: 'declined' }])).toEqual([
+      undefined,
+      'declined',
+    ]);
+    expect(
+      decidedWith([
+        { callId: 'toolu_a', status: 'shared', data: { outcome: 'applied', ids: ['b1'] } },
+        { callId: 'toolu_b', status: 'shared', data: { outcome: 'applied', created: true } },
+      ])
+    ).toEqual(['applied', 'created']);
+    expect(
+      decidedWith([
+        { callId: 'toolu_a', status: 'shared', data: { outcome: 'refused', reason: 'No room' } },
+        { callId: 'toolu_b', status: 'unavailable' },
+        { callId: 'toolu_a2', status: 'declined' },
+        'junk',
+        { callId: 'toolu_b', status: 'shared', data: null },
+      ])
+    ).toEqual([undefined, undefined]);
+  });
+});
+
+describe('a change to the layout', () => {
+  it('counts an applied set and a set opened in the app, not an opened export window', () => {
+    const opened = { outcome: 'opened', kind: 'design', name: 'Bin', format: 'stl', split: null };
+    expect(changedLayout({ outcome: 'applied', added: {} })).toBe(true);
+    expect(changedLayout({ outcome: 'opened' })).toBe(true);
+    expect(changedLayout(opened)).toBe(false);
+    expect(changedLayout({ outcome: 'refused', reason: 'No.' })).toBe(false);
+    const turn = (data: unknown): Pick<StoredTurn, 'results'> => ({
+      results: [{ callId: 'toolu_e', status: 'shared', data }],
+    });
+    expect(appliedChanges(turn(opened))).toBe(false);
+    expect(appliedChanges(turn({ outcome: 'applied', added: {} }))).toBe(true);
+  });
+});

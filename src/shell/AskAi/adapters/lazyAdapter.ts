@@ -1,0 +1,80 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import type { AskAiAdapter } from '@/features/ask-ai/adapter';
+
+/**
+ * An adapter whose code loads apart from the main chunk. Until it loads, it
+ * answers with the tool's bare place and no open design; each use while it is
+ * missing tries the load again, so a chunk that failed offline loads with the
+ * next question.
+ */
+export function lazyAdapter(load: () => Promise<AskAiAdapter>, place: string): AskAiAdapter {
+  let loaded: AskAiAdapter | null = null;
+  let loading: Promise<void> | null = null;
+  const onLoad = new Set<() => void>();
+  const ready = (): Promise<void> => {
+    if (loaded !== null) return Promise.resolve();
+    loading ??= load().then(
+      (adapter) => {
+        loaded = adapter;
+        const waiting = [...onLoad];
+        onLoad.clear();
+        for (const run of waiting) run();
+      },
+      () => {
+        loading = null;
+      }
+    );
+    return loading;
+  };
+  return {
+    ready,
+    place: () => {
+      if (loaded === null) void ready();
+      return loaded?.place() ?? place;
+    },
+    openDesign: () => {
+      if (loaded === null) void ready();
+      return loaded?.openDesign() ?? null;
+    },
+    onScreen: () => loaded?.onScreen?.(),
+    baseplateScreen: () => loaded?.baseplateScreen?.() ?? null,
+    // After the load, in the order called, so a clear never runs before its preview.
+    preview: (call) => {
+      void ready().then(() => loaded?.preview?.(call));
+    },
+    clearPreview: () => {
+      void ready().then(() => loaded?.clearPreview?.());
+    },
+    loaded: () => loaded,
+    settled: async () => {
+      await ready();
+      await loaded?.settled?.();
+    },
+    situation: {
+      subscribe: (listener) => {
+        let stop = loaded?.situation?.subscribe(listener);
+        // A load that failed runs again with the next use, so the listener
+        // waits for the load, not for one try.
+        const follow = (): void => {
+          stop = loaded?.situation?.subscribe(listener);
+          listener();
+        };
+        if (loaded === null) {
+          onLoad.add(follow);
+          void ready();
+        }
+        return () => {
+          onLoad.delete(follow);
+          stop?.();
+        };
+      },
+      get: () => loaded?.situation?.get() ?? 'default',
+    },
+    check: async () => {
+      await ready();
+      // No code, no checks: an empty list would read as a clean result.
+      if (loaded === null) throw new Error('The checks did not load.');
+      return (await loaded.check?.()) ?? [];
+    },
+  };
+}

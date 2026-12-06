@@ -1,0 +1,850 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+/**
+ * Three.js 3D preview canvas for the bin designer.
+ * Renders the generated mesh with enhanced lighting, gradient background,
+ * smooth camera transitions, auto-framing, dimension lines, and a footprint grid.
+ *
+ * Camera math, the auto-framing controller and the preset-transition hook
+ * live in `previewCanvasCamera.tsx`. The overlay components (TouchHint,
+ * GeneratingIndicator) live in `previewCanvasOverlays.tsx`.
+ */
+
+import { useRef, useCallback, useEffect, useMemo } from 'react';
+import { Canvas } from '@react-three/fiber';
+import { OrbitControls } from '@react-three/drei';
+// Side-effect: must run before any <Text> mounts under this Canvas.
+import '@/shared/webgl/configureTroikaText';
+import { useShallow } from 'zustand/react/shallow';
+import type { OrbitControls as OrbitControlsType } from 'three-stdlib';
+import {
+  useDisplayedDesigner,
+  useGetDisplayed,
+} from '@/features/bin-designer/store/displayedDesign';
+import { useDesignerRouting } from '@/shared/hooks/useDesignerRouting';
+import { binSplitChunkUnits } from '@/shared/utils/binSplitFit';
+import { PanelErrorBoundary } from '@/shared/components/PanelErrorBoundary';
+import {
+  BinMesh,
+  LidMesh,
+  StackPlateMesh,
+  SlideTrayMesh,
+  DetachableFeetMesh,
+  KnifeRestMesh,
+  SlantSupportMesh,
+  LabelPlateMeshes,
+  LidGuideLine,
+  LidExplodeSlider,
+  FeetDetachSlider,
+  LID_OFFSET_DEFAULT,
+  EXPLODE_SLIDER_SLOTS,
+  BinAxisLabels,
+  AssembledBinDimensions,
+  CompartmentDimensions,
+  CompartmentPicker,
+  MeasureTool,
+  BinNameLabel,
+  PreviewControls,
+  PreviewSkeleton,
+  GhostDividers,
+  GhostWireframe,
+  GhostCompartmentPreview,
+  GhostLabelTabs,
+  GhostScoops,
+  GhostSlotLines,
+  GhostAuthoredDividers,
+  GhostDividerPieces,
+  GhostCutouts,
+  GhostLidCutouts,
+  GhostWallCutouts,
+  GhostHandles,
+  GhostSurfaceText,
+  GhostKnives,
+  OverhangHighlight,
+  BinSplitLines,
+  SplitBinMeshes,
+} from '../preview';
+import { GradientBackground } from '../preview/GradientBackground';
+import { FindCause } from '../FindCause';
+import { FootprintGrid } from '@/shared/components/preview/FootprintGrid';
+import { SceneLighting } from '@/shared/components/preview/SceneLighting';
+import { useDesignerKeyboard } from '../../hooks/useDesignerKeyboard';
+import { useDoubleTapReset } from '../../hooks/useDoubleTapReset';
+import { useSplitPreview } from '../../hooks/useSplitPreview';
+import { useLayoutPrintBed } from '../../hooks/useLayoutPrintBed';
+import { setPreviewCanvas, clearPreviewCanvas } from '../../utils/thumbnail';
+import { describeBin, getStatusAnnouncement } from '../../utils/a11y';
+import { useResponsive } from '@/shared/hooks/useResponsive';
+import { stackJunctionMm, stackPitchMm } from '@/shared/utils/heightUnits';
+import { useTranslation } from '@/i18n';
+import { useMeasureUnit } from '@/shared/hooks/useMeasureUnit';
+import { hasDetachableFeet } from '@/features/bin-designer/types/base';
+import { planKnifeRest } from '@/shared/utils/knifeRestPlan';
+import { planHingeLid } from '@/shared/utils/hingeLidPlan';
+import { shouldGenerateLid } from '@/shared/utils/lidCompatibility';
+import { useToastStore } from '@/core/store/toast';
+import {
+  CameraController,
+  usePresetTransition,
+  framingDistance,
+  framingCenter,
+  CAMERA_FOV,
+} from './previewCanvasCamera';
+import { previewFramingBox } from '@/features/bin-designer/components/PreviewCanvas/previewFraming';
+import { PreviewContextSync } from './PreviewContextSync';
+import { useCanvasViewState } from './useCanvasViewState';
+import { visibleCanvasView, type CanvasRole, type CanvasViewCommands } from './canvasViews';
+import { CameraRig } from '@/shared/components/preview/CameraRig';
+import { SpaceMouseController } from '@/shared/spacemouse/components/SpaceMouseController';
+import { TouchHint, GeneratingIndicator } from './previewCanvasOverlays';
+import {
+  detectWebGL,
+  WebGLFallback,
+  WebGLErrorBoundary,
+  WebGLContextLossGuard,
+} from '@/shared/webgl';
+import { WorkshopCanvas } from '../Workshop/WorkshopCanvas';
+import { ColorToolOverlay } from './ColorToolOverlay';
+import { MeasureOverlay } from './MeasureOverlay';
+import type { ColorZone } from '@/features/bin-designer/types/featureColors';
+import { PipetteIcon } from '@/design-system/Icon';
+import { IconButton } from '@/design-system';
+import { useSwapZoneWithToast } from '../../hooks/useSwapZoneWithToast';
+import { savePreviewColor, usePreviewColor } from '../../hooks/usePreviewColor';
+import { PreviewBackgroundScope } from '@/shared/components/preview/usePreviewColors';
+
+interface PreviewCanvasProps {
+  /**
+   * Hide non-mesh chrome (footprint grid, dimension lines/labels, name label)
+   * so only the bin on its gradient background is captured. Used by the
+   * dev-only thumbnail route; the normal designer leaves it false.
+   */
+  readonly hideChrome?: boolean;
+  /**
+   * `preview` draws a proposed design over the live canvas, under a displayed
+   * design provider. It owns nothing the live canvas owns: no capture
+   * registration, keyboard, split driver, measuring, colour picks or
+   * SpaceMouse, and no preserved drawing buffer.
+   */
+  readonly canvasRole?: CanvasRole;
+}
+
+/** The split pieces the live design needs; a preview builds its own. */
+function SplitPreviewDriver() {
+  useSplitPreview();
+  return null;
+}
+
+/**
+ * View keys act on the canvas the user sees: the preview while one is up. Undo
+ * and redo always act on the store, once.
+ */
+function DesignerKeyboard({
+  own,
+  onUndo,
+  onRedo,
+  onToolSwitch,
+}: {
+  own: CanvasViewCommands;
+  onUndo: () => void;
+  onRedo: () => void;
+  onToolSwitch: () => void;
+}) {
+  const visible = useCallback(
+    (): CanvasViewCommands => visibleCanvasView()?.commands ?? own,
+    [own]
+  );
+  const onCameraPreset = useCallback(
+    (preset: Parameters<CanvasViewCommands['setCameraPreset']>[0]) =>
+      visible().setCameraPreset(preset),
+    [visible]
+  );
+  const onResetView = useCallback(() => visible().resetView(), [visible]);
+  const onToggleWireframe = useCallback(() => visible().toggleWireframe(), [visible]);
+  const onToggleXray = useCallback(() => visible().toggleXray(), [visible]);
+  const onToggleProjection = useCallback(() => visible().toggleProjection(), [visible]);
+  useDesignerKeyboard({
+    onCameraPreset,
+    onResetView,
+    onToggleWireframe,
+    onToggleXray,
+    onToggleProjection,
+    onUndo,
+    onRedo,
+    onToolSwitch,
+  });
+  return null;
+}
+
+export function PreviewCanvas(props: PreviewCanvasProps = {}) {
+  const itemKind = useDisplayedDesigner((s) => s.itemKind);
+  return (
+    <PreviewBackgroundScope value>
+      {itemKind === 'assembly' ? <WorkshopCanvas /> : <BinPreviewCanvas {...props} />}
+    </PreviewBackgroundScope>
+  );
+}
+
+function BinPreviewCanvas({
+  hideChrome = false,
+  canvasRole: role = 'live',
+}: PreviewCanvasProps = {}) {
+  const t = useTranslation();
+  const { readoutValue, symbol } = useMeasureUnit();
+  const isPreview = role === 'preview';
+  const controlsRef = useRef<OrbitControlsType>(null);
+  const invalidateRef = useRef<(() => void) | null>(null);
+  const stopFramingRef = useRef<(() => void) | null>(null);
+  const webgl = detectWebGL();
+
+  const previewColor = usePreviewColor();
+
+  // Clean up canvas ref on unmount. A preview never registered one.
+  useEffect(() => {
+    if (isPreview) return;
+    return () => clearPreviewCanvas();
+  }, [isPreview]);
+
+  const {
+    wasmStatus,
+    generationStatus,
+    isDraft,
+    hasMesh,
+    meshError,
+    params,
+    envelope,
+    designName,
+    canRevert,
+    splitViewMode,
+    setSplitViewMode,
+    splitPieceMeshes,
+    colorTool,
+    setColorTool,
+    setPickerOverlay,
+  } = useDisplayedDesigner(
+    useShallow((s) => ({
+      wasmStatus: s.wasmStatus,
+      generationStatus: s.generation.status,
+      isDraft: s.generation.isDraft,
+      hasMesh: s.generation.mesh !== null && s.generation.mesh.vertices !== null,
+      meshError: s.generation.mesh?.error ?? null,
+      params: s.params,
+      envelope: s.envelope,
+      designName: s.designName,
+      canRevert: s.history.past.length > 0,
+      splitViewMode: s.ui.splitViewMode,
+      setSplitViewMode: s.setSplitViewMode,
+      splitPieceMeshes: s.ui.splitPieceMeshes,
+      colorTool: s.ui.colorTool,
+      setColorTool: s.setColorTool,
+      setPickerOverlay: s.setPickerOverlay,
+    }))
+  );
+
+  // Scene dimensions
+  const width = envelope?.width ?? params.width;
+  const depth = envelope?.depth ?? params.depth;
+  const height = params.height;
+  const framingBox = useMemo(() => previewFramingBox(params, width, depth), [params, width, depth]);
+  const framingTarget = useMemo<readonly [number, number, number]>(() => {
+    const c = framingCenter(framingBox);
+    return [c.x, c.y, c.z];
+  }, [framingBox]);
+  const presetFramingBox = useMemo(() => previewFramingBox(params), [params]);
+  const framedDistance = framingDistance(framingBox, CAMERA_FOV);
+
+  // Smooth camera preset transitions
+  const moveToPreset = usePresetTransition(
+    controlsRef,
+    invalidateRef,
+    params.width,
+    params.depth,
+    params.height,
+    params.gridUnitMm,
+    params.heightUnitMm,
+    params.gridUnitMmY,
+    presetFramingBox
+  );
+
+  const {
+    initialView,
+    wireframe,
+    xray,
+    projection,
+    activePreset,
+    lidOffsetMm,
+    setLidOffsetMm,
+    feetOffsetMm,
+    setFeetOffsetMm,
+    restOffsetMm,
+    setRestOffsetMm,
+    setCameraPreset,
+    resetView,
+    toggleWireframe,
+    toggleXray,
+    toggleProjection,
+    handleOrbitStart,
+  } = useCanvasViewState({
+    role,
+    controlsRef,
+    invalidateRef,
+    stopFramingRef,
+    framedDistance,
+    moveToPreset,
+  });
+  const cameraInitialView = useMemo(
+    () =>
+      initialView?.pose
+        ? { pose: initialView.pose, framedDistance: initialView.framedDistance }
+        : undefined,
+    [initialView]
+  );
+  const ownViewCommands = useMemo<CanvasViewCommands>(
+    () => ({ setCameraPreset, resetView, toggleWireframe, toggleXray, toggleProjection }),
+    [setCameraPreset, resetView, toggleWireframe, toggleXray, toggleProjection]
+  );
+
+  const swapZoneWithToast = useSwapZoneWithToast();
+
+  // Clicking a zone with eyedropper opens the picker at the click point.
+  // Clicking during the swap flow advances the swap state machine (the
+  // store also accepts panel-row picks, so this is one of two entry paths).
+  // pickerOverlay lives in the store, so any path that clears `colorTool`
+  // (toolbar buttons, multi-color toggle, ESC, banner X) clears the
+  // picker atomically — no orphaned floating picker after the tool exits.
+  const handleZoneClick = useCallback(
+    (zone: ColorZone, screen: { x: number; y: number }) => {
+      if (colorTool === 'eyedropper') {
+        setPickerOverlay({ zone, x: screen.x, y: screen.y });
+        return;
+      }
+      if (colorTool === 'swap-pick-first' || colorTool === 'swap-pick-second') {
+        swapZoneWithToast(zone);
+      }
+    },
+    [colorTool, swapZoneWithToast, setPickerOverlay]
+  );
+
+  // Picker closes on user dismissal; eyedropper mode persists so the user
+  // can recolor multiple zones in one session.
+  const handleClosePicker = useCallback(() => setPickerOverlay(null), [setPickerOverlay]);
+
+  // A bin can carry several sliders, and they share one anchor on the right
+  // edge — so each takes the next free slot down the list.
+  const showLidSlider = useMemo(() => shouldGenerateLid(params), [params]);
+  const showFeetSlider = hasDetachableFeet(params.base);
+  // Companion only: an integrated rest is part of the block, so there is
+  // nothing to separate from it.
+  const showRestSlider = useMemo(() => planKnifeRest(params)?.style === 'companion', [params]);
+  // The angle a hinged lid comes to rest at, or null when this lid is not
+  // hinged. Read from the PLAN, so the slider cannot offer an angle the
+  // geometry was not trimmed for.
+  const hingeStopDeg = useMemo(() => planHingeLid(params).geometry?.stopAngleDeg ?? null, [params]);
+  const restSliderSlot = EXPLODE_SLIDER_SLOTS[(showLidSlider ? 1 : 0) + (showFeetSlider ? 1 : 0)];
+
+  // Reset the explode slider to its default whenever it reappears. Without
+  // this, a stale value (e.g. 80mm from a previous session) persists across the
+  // slider's unmount/remount cycle — hiding the slider doesn't clear the
+  // parent-owned `lidOffsetMm`.
+  const wasLidSliderShownRef = useRef(showLidSlider);
+  useEffect(() => {
+    if (showLidSlider && !wasLidSliderShownRef.current) {
+      setLidOffsetMm(LID_OFFSET_DEFAULT);
+    }
+    wasLidSliderShownRef.current = showLidSlider;
+  }, [showLidSlider, setLidOffsetMm]);
+
+  // Same stale-value problem the lid has: the rest's slider unmounts with the
+  // rest, but the offset it set is parent-owned and outlives it.
+  const wasRestEnabledRef = useRef(showRestSlider);
+  useEffect(() => {
+    if (showRestSlider && !wasRestEnabledRef.current) setRestOffsetMm(0);
+    wasRestEnabledRef.current = showRestSlider;
+  }, [showRestSlider, setRestOffsetMm]);
+
+  const { printBedSize: bedSize, printBedDepth: bedDepth } = useLayoutPrintBed();
+  const maxGrid = useMemo(
+    () => binSplitChunkUnits(params, bedSize, bedDepth),
+    [bedSize, bedDepth, params]
+  );
+  const needsSplit = params.width > maxGrid.width || params.depth > maxGrid.depth;
+
+  // Show split piece meshes when pieces are generated and bin needs splitting
+  const showSplitPieces = splitPieceMeshes.length > 0 && needsSplit;
+  // Apart, the pieces no longer meet the whole bin's size lines; each piece names its own size.
+  const piecesApart = showSplitPieces && splitViewMode === 'exploded';
+
+  // Screen reader description
+  const binDescription = describeBin(params);
+  const statusAnnouncement = getStatusAnnouncement(wasmStatus, generationStatus, hasMesh, t);
+
+  const measureActive = useDisplayedDesigner((s) => s.ui.measure.active);
+  const setMeasureActive = useDisplayedDesigner((s) => s.setMeasureActive);
+  const toggleMeasure = useCallback(
+    () => setMeasureActive(!measureActive),
+    [measureActive, setMeasureActive]
+  );
+
+  const undo = useDisplayedDesigner((s) => s.undo);
+  const redo = useDisplayedDesigner((s) => s.redo);
+  // Ghost overlays read bin sub-configs (compartments, scoop, dividers, …);
+  // gate them off for non-bin item kinds.
+  const isBinKind = useDisplayedDesigner((s) => s.itemKind === 'bin');
+  const addToast = useToastStore((s) => s.addToast);
+  const { navigateToPlanner } = useDesignerRouting();
+
+  // Revert to last working configuration on generation error
+  const handleRevert = useCallback(() => {
+    undo();
+    addToast({ message: t('binDesigner.revertedToWorking'), type: 'info', duration: 3000 });
+  }, [undo, addToast, t]);
+
+  const getDisplayed = useGetDisplayed();
+  const handleRetry = useCallback(() => {
+    // A preview has no retry: its build is not the store's, and a retry
+    // writes the params it reads back into the store.
+    if (isPreview || wasmStatus === 'unsupported') return;
+    if (wasmStatus === 'error') {
+      window.location.reload();
+    } else {
+      const { params: currentParams, setParams } = getDisplayed();
+      setParams({ ...currentParams });
+    }
+  }, [isPreview, wasmStatus, getDisplayed]);
+
+  const showColors = params.featureColors.enabled;
+
+  // Responsive state for touch optimizations
+  const { isDesktop, isTouchDevice } = useResponsive();
+
+  // Double-tap to reset view (touch only). The hook ignores multi-touch
+  // gestures so pinch-to-zoom never misfires as a double-tap.
+  const {
+    onPointerDown: onDoubleTapPointerDown,
+    onPointerUp: onDoubleTapPointerUp,
+    onPointerCancel: onDoubleTapPointerCancel,
+  } = useDoubleTapReset({ onDoubleTap: resetView, disabled: isDesktop });
+
+  // A Manifold pre-draft can land while the exact worker's WASM is still
+  // loading (cold start) — show it rather than the skeleton; the overlay below
+  // keeps signalling that the exact geometry is still on its way.
+  const showSkeleton =
+    !hasMesh ||
+    wasmStatus === 'error' ||
+    wasmStatus === 'unsupported' ||
+    (wasmStatus !== 'ready' && !isDraft);
+  // Keep the loading indicator up while a fast draft is shown and the exact
+  // geometry is still computing, not just during 'generating'.
+  const showOverlay = (generationStatus === 'generating' || isDraft) && hasMesh;
+
+  // Cursor swap only applies when multi-color is on too — `colorTool` is
+  // cleared on disable, but guard defensively in case state ever drifts.
+  const toolActive = colorTool !== null && showColors;
+
+  return (
+    <div
+      className={`@container relative h-full w-full touch-manipulation ${
+        toolActive ? '[&_canvas]:cursor-crosshair' : ''
+      }`}
+      role="img"
+      aria-label={binDescription}
+      onPointerDown={onDoubleTapPointerDown}
+      onPointerUp={onDoubleTapPointerUp}
+      onPointerCancel={onDoubleTapPointerCancel}
+      // Page translators rewrap the frequently-updated overlay/status text
+      // below, desyncing React's DOM and crashing the reconciler. This is a
+      // 3D tool surface (icons + live status), so opting it out of translation
+      // costs nothing and keeps the canvas subtree stable.
+      translate="no"
+    >
+      {/* ARIA live region for status announcements */}
+      <div aria-live="polite" aria-atomic="true" className="sr-only">
+        {statusAnnouncement}
+      </div>
+
+      {!isPreview && (
+        <>
+          <SplitPreviewDriver />
+          <DesignerKeyboard
+            own={ownViewCommands}
+            onUndo={undo}
+            onRedo={redo}
+            onToolSwitch={navigateToPlanner}
+          />
+        </>
+      )}
+
+      {!webgl.available && webgl.reason ? (
+        <WebGLFallback />
+      ) : showSkeleton ? (
+        // A preview shows only once it has a mesh; its build state is the
+        // caller's to show.
+        isPreview ? null : (
+          <PreviewSkeleton
+            wasmStatus={wasmStatus}
+            generationStatus={generationStatus}
+            errorMessage={meshError}
+            onRetry={handleRetry}
+            onRevert={handleRevert}
+            canRevert={canRevert}
+            findCause={isBinKind ? <FindCause /> : undefined}
+          />
+        )
+      ) : (
+        <PanelErrorBoundary panelName="3D Preview">
+          <WebGLErrorBoundary>
+            <Canvas
+              frameloop="demand"
+              onCreated={({ gl }) => {
+                if (!isPreview) setPreviewCanvas(gl.domElement);
+              }}
+              // The live canvas keeps its buffer for captures; nothing captures
+              // a preview, and the second buffer costs a frame's worth of memory.
+              gl={{ antialias: true, preserveDrawingBuffer: !isPreview }}
+            >
+              <CameraRig
+                projection={projection}
+                initialPosition={[100, -100, 80]}
+                target={framingTarget}
+                // The default 2000mm far plane sits INSIDE the framing
+                // distance for the largest bins (a 16x16x50 frames at
+                // ~2040mm), clipping the rear half and the target itself.
+                // 1.6x the ideal distance clears the far side of the bounding
+                // sphere (ideal ≈ 2.4x the radius at this fov).
+                far={Math.max(2000, 1.6 * framedDistance)}
+              />
+              {!isPreview && <PreviewContextSync />}
+              <WebGLContextLossGuard />
+              {!isPreview && <SpaceMouseController />}
+
+              <GradientBackground />
+
+              {/* 3-point lighting (theme-aware ground bounce) */}
+              <SceneLighting />
+
+              {/* Camera controller for auto-framing */}
+              <CameraController
+                controlsRef={controlsRef}
+                invalidateRef={invalidateRef}
+                projection={projection}
+                width={width}
+                depth={depth}
+                height={height}
+                gridUnitMm={params.gridUnitMm}
+                gridUnitMmY={params.gridUnitMmY}
+                heightUnitMm={params.heightUnitMm}
+                initialView={cameraInitialView}
+                stopFramingRef={stopFramingRef}
+                framingBox={framingBox}
+              />
+
+              {/* Bin mesh — swap for per-piece meshes when split */}
+              {showSplitPieces ? (
+                <SplitBinMeshes
+                  color={previewColor}
+                  wireframe={wireframe}
+                  xray={xray}
+                  {...(isPreview ? {} : { onZoneClick: handleZoneClick })}
+                />
+              ) : (
+                <BinMesh
+                  wireframe={wireframe}
+                  xray={xray}
+                  color={previewColor}
+                  {...(isPreview ? {} : { onZoneClick: handleZoneClick })}
+                />
+              )}
+
+              {/* Click-lock lid (renders only when params.lid.enabled produced
+                a mesh). `lidOffsetMm` controls position + opacity in lockstep. */}
+              <LidMesh
+                color={previewColor}
+                lidOffsetMm={lidOffsetMm}
+                wireframe={wireframe}
+                xray={xray}
+                showSplitPieces={showSplitPieces}
+              />
+              {/* Separate stack-grid baseplate (renders only when
+                params.lid.separateStackPlate produced a mesh) — floats above
+                the lid to show the glue-on split. */}
+              <StackPlateMesh
+                color={previewColor}
+                lidOffsetMm={lidOffsetMm}
+                wireframe={wireframe}
+                xray={xray}
+              />
+              {/* Sliding tray, seated on its rail (renders only when
+                params.slide produced a mesh). Shown in place because the
+                mechanism is the point, and how far it stands proud of the rim
+                is only obvious when you can see it sitting there. */}
+              <SlideTrayMesh
+                color={previewColor}
+                // Without a lid there is no slider to lower the parent's default.
+                lidOffsetMm={showLidSlider ? lidOffsetMm : 0}
+                wireframe={wireframe}
+                xray={xray}
+              />
+              <DetachableFeetMesh
+                color={previewColor}
+                offsetMm={feetOffsetMm}
+                wireframe={wireframe}
+                xray={xray}
+              />
+              {/* Knife-block handle rest, standing beside the block on the same
+                ground plane (renders only when the design's rest is a
+                companion and the worker produced it). */}
+              <KnifeRestMesh
+                color={previewColor}
+                offsetMm={restOffsetMm}
+                wireframe={wireframe}
+                xray={xray}
+              />
+              <SlantSupportMesh color={previewColor} wireframe={wireframe} xray={xray} />
+              {/* Swappable label plates (socket mode): seated in their sockets
+                and again in a reference row beside the bin. Shares the explode
+                slider — it withdraws the seated ones, the row stays put. */}
+              <LabelPlateMeshes
+                color={previewColor}
+                // The slider only exists with a lid; without one the parent
+                // still holds its default, which would leave every plate
+                // hovering out of its slot.
+                lidOffsetMm={showLidSlider ? lidOffsetMm : 0}
+                wireframe={wireframe}
+              />
+              {/* Dashed guide line between bin's lip top and lid's mating opening,
+                visible only when the lid is meaningfully exploded. */}
+              {params.lid.enabled && params.base.stackingLip && (
+                <LidGuideLine lidOffsetMm={lidOffsetMm} />
+              )}
+
+              {/* Through-cuts in the lid's plate. Outside the bin-overlay block
+                below because it rides the lid, not the bin, and needs the same
+                explode offset the lid mesh does. */}
+              <GhostLidCutouts lidOffsetMm={lidOffsetMm} />
+
+              {/* Ghost outlines during generation (bin-only feature overlays) */}
+              {isBinKind && (
+                <>
+                  <GhostWireframe />
+                  <GhostDividers />
+                  <GhostCompartmentPreview />
+                  <GhostLabelTabs />
+                  <GhostScoops />
+                  <GhostSlotLines />
+                  <GhostAuthoredDividers />
+                  <GhostDividerPieces />
+                  <GhostCutouts />
+                  <GhostWallCutouts />
+                  <GhostHandles />
+                  <GhostSurfaceText />
+                  <GhostKnives />
+                </>
+              )}
+
+              {/* Overhang-section hover highlight — lights up the affected wall */}
+              <OverhangHighlight />
+
+              {/* Split lines for oversized bins — hidden when pieces are shown */}
+              {!showSplitPieces && <BinSplitLines />}
+
+              {/* Footprint grid */}
+              {!hideChrome && (
+                <FootprintGrid
+                  width={width}
+                  depth={depth}
+                  gridUnitMm={params.gridUnitMm}
+                  gridUnitMmY={params.gridUnitMmY}
+                />
+              )}
+
+              {!hideChrome && !piecesApart && (
+                <>
+                  <BinAxisLabels
+                    width={width}
+                    depth={depth}
+                    gridUnitMm={params.gridUnitMm}
+                    gridUnitMmY={params.gridUnitMmY}
+                  />
+                  {isBinKind && (
+                    <>
+                      <AssembledBinDimensions
+                        width={width}
+                        depth={depth}
+                        gridUnitMm={params.gridUnitMm}
+                        gridUnitMmY={params.gridUnitMmY}
+                        stackPitchLabel={
+                          params.base.stackingLip
+                            ? t('stackSolver.overlayPitch', {
+                                pitch: readoutValue(
+                                  stackPitchMm(
+                                    height,
+                                    params.heightUnitMm,
+                                    stackJunctionMm(params.base.lowProfile)
+                                  )
+                                ),
+                                unit: symbol,
+                              })
+                            : undefined
+                        }
+                      />
+                      {!showSplitPieces && (
+                        <>
+                          {/* Active-compartment cavity dimensions (hover/select driven) */}
+                          <CompartmentDimensions />
+                          {/* Measure and the colour tool take clicks on the bin, and a
+                              proposed design must not pin the live one. */}
+                          {!isPreview && !measureActive && !toolActive && <CompartmentPicker />}
+                        </>
+                      )}
+                    </>
+                  )}
+                  <BinNameLabel
+                    width={width}
+                    depth={depth}
+                    gridUnitMm={params.gridUnitMm}
+                    gridUnitMmY={params.gridUnitMmY}
+                    name={designName}
+                  />
+                </>
+              )}
+
+              {/* Measuring tool. Last in the scene so its overlay draws over the
+                  model; it raycasts the mesh arrays itself rather than joining
+                  the scene, so nothing here reaches the published GLB. */}
+              {!isPreview && <MeasureTool />}
+
+              {/* Orbit controls - Z-up with polar limits, pan disabled on mobile */}
+              <OrbitControls
+                ref={controlsRef}
+                makeDefault
+                target={framingTarget}
+                enableDamping
+                dampingFactor={0.12}
+                rotateSpeed={isTouchDevice ? 1.0 : 0.8}
+                zoomSpeed={isTouchDevice ? 1.2 : 1.0}
+                minDistance={20}
+                maxDistance={800}
+                maxPolarAngle={Math.PI * 0.85}
+                minPolarAngle={Math.PI * 0.05}
+                enablePan={isDesktop}
+                onStart={handleOrbitStart}
+              />
+            </Canvas>
+          </WebGLErrorBoundary>
+
+          {/* Nostalgic loading indicator (bottom center) */}
+          {showOverlay && <GeneratingIndicator />}
+
+          {/* Lid explode slider — only when the worker builds a lid. A flush
+              sliding lid needs no stacking lip, and a blocked lid is never built. */}
+          {/* A hinged lid swings, so its slider carries DEGREES and stops where
+              the lid does. Same control, different units — see the slider's own
+              note on why this is a prop and not a second component. */}
+          {showLidSlider && (
+            <LidExplodeSlider
+              value={lidOffsetMm}
+              onChange={setLidOffsetMm}
+              {...(hingeStopDeg !== null
+                ? {
+                    max: hingeStopDeg,
+                    unit: t('binDesigner.preview.degreeUnit'),
+                    labels: {
+                      open: t('binDesigner.preview.lidOpen'),
+                      closed: t('binDesigner.preview.lidClosed'),
+                      aria: t('binDesigner.preview.lidHingeSlider'),
+                    },
+                  }
+                : {})}
+            />
+          )}
+
+          {showFeetSlider && (
+            <FeetDetachSlider
+              value={feetOffsetMm}
+              onChange={setFeetOffsetMm}
+              showsBesideLid={showLidSlider}
+            />
+          )}
+
+          {/* Slides the handle rest further from the block along the exit axis.
+              Not inverted: the rest travels sideways, so neither end of the
+              track is the way the part moves, and "up = further apart" is the
+              reading the lid's slider already established. */}
+          {showRestSlider && (
+            <LidExplodeSlider
+              value={restOffsetMm}
+              onChange={setRestOffsetMm}
+              slot={restSliderSlot}
+              labels={{
+                open: t('binDesigner.preview.knifeRestApart'),
+                closed: t('binDesigner.preview.knifeRestMated'),
+                aria: t('binDesigner.preview.knifeRestSlider'),
+              }}
+            />
+          )}
+
+          {/* Control buttons */}
+          {!hideChrome && (
+            <PreviewControls
+              wireframe={wireframe}
+              xray={xray}
+              projection={projection}
+              previewColor={previewColor}
+              activePreset={activePreset}
+              onWireframeToggle={toggleWireframe}
+              onXrayToggle={toggleXray}
+              onProjectionToggle={toggleProjection}
+              onColorChange={savePreviewColor}
+              onCameraPreset={setCameraPreset}
+              onResetView={resetView}
+              needsSplit={needsSplit}
+              splitViewMode={splitViewMode}
+              onSplitViewModeChange={setSplitViewMode}
+              hideColorPicker={isPreview}
+              backgroundOnly={showColors}
+              {...(isPreview
+                ? {}
+                : {
+                    measureActive,
+                    onMeasureToggle: toggleMeasure,
+                    showSizesToggle: isBinKind && !showSplitPieces,
+                  })}
+            />
+          )}
+
+          {/* Eyedropper toolbar button — only when multi-color is on. The
+              button is paired with one in the Colors panel header; both
+              enter eyedropper mode. */}
+          {!hideChrome && !isPreview && showColors && (
+            <IconButton
+              type="button"
+              touchTarget={false}
+              onClick={() => setColorTool(colorTool === 'eyedropper' ? null : 'eyedropper')}
+              className={`absolute bottom-3 left-3 z-20 inline-flex h-9 w-9 items-center justify-center rounded-full border shadow-md backdrop-blur transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                colorTool === 'eyedropper'
+                  ? 'border-accent bg-accent text-on-accent'
+                  : 'border-stroke-subtle/60 bg-surface-elevated/90 text-content-secondary hover:text-content'
+              }`}
+              aria-label={t('binDesigner.colors.eyedropper.enter')}
+              aria-pressed={colorTool === 'eyedropper'}
+              title={t('binDesigner.colors.eyedropper.enter')}
+            >
+              <PipetteIcon size="sm" />
+            </IconButton>
+          )}
+
+          {/* Banner + click-anchored picker — rendered above canvas. The
+              overlay reads `pickerOverlay` from the store, so any tool exit
+              clears it without prop drilling. */}
+          {!isPreview && showColors && <ColorToolOverlay onClosePicker={handleClosePicker} />}
+
+          {/* Measuring tool chrome. Renders its own null when inactive, and is
+              not gated on `showColors` because the two tools are exclusive. */}
+          {!isPreview && <MeasureOverlay />}
+
+          {/* Touch gesture hint (mobile/tablet first visit) */}
+          {!isPreview && <TouchHint />}
+        </PanelErrorBoundary>
+      )}
+    </div>
+  );
+}

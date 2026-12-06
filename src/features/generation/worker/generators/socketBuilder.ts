@@ -1,0 +1,455 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+/**
+ * Socket cell generation for Gridfinity bin bases.
+ *
+ * Builds the segmented base socket grid: per-cell tapered frustum sockets
+ * (full 42mm + half 21mm cells) with optional magnet/screw holes.
+ *
+ * Socket coordinate system:
+ * - Z=0: top face (mates with bin body)
+ * - Z=-socketHeight: bottom face (SOCKET_HEIGHT, or shorter on a low profile)
+ */
+
+import {
+  drawRoundedRectangle,
+  unwrap,
+  fuseAll,
+  cutAll,
+  translate,
+  withScope,
+  booleanPipeline,
+  isOk,
+} from 'brepjs';
+import type { Shape3D, ValidSolid, Sketch, DisposalScope, BooleanPipelineStep } from 'brepjs';
+import {
+  SIZE,
+  CLEARANCE,
+  footCornerRadius,
+  safeSectionRect,
+  SOCKET_HEIGHT,
+  SOCKET_TAPER_WIDTH,
+  footProfileFor,
+} from './generatorTypes';
+import type { ResolvedOverhang } from './overhang';
+import {
+  socketCacheKey,
+  getSocketCache,
+  setSocketCache,
+  getCellSocketTemplateCache,
+  setCellSocketTemplateCache,
+} from './shapeCache';
+import { buildCacheKey, quantize } from './cacheKeyUtils';
+import { resolvePitch, type GridUnitInput } from './gridPitch';
+import { socketHoleCutters } from './socketHoles';
+import { socketHoleSites } from '@/shared/generation/socketHoleSites';
+import type { MagnetHoleStyle } from '@/shared/generation/magnetHoleStyle';
+import { PLAIN_MAGNET_HOLE, magnetHoleStyleKey } from '@/shared/generation/magnetHoleStyle';
+import type { MagnetAnchor } from '@/core/types';
+import { DEFAULT_MAGNET_ANCHOR } from '@/core/types';
+import { hashMask, isPartialMask, type CellMask } from '@/shared/utils/cellMask';
+import type { FootLattice } from '@/shared/types/bin';
+import {
+  DEFAULT_FRACTIONAL_EDGE,
+  DEFAULT_SOCKET_CELL_PLAN,
+  filledSocketCells,
+  overhangFootCells,
+  type FractionalEdge,
+  type SocketCellPlan,
+} from '@/shared/generation/socketCellPlan';
+
+/**
+ * Where one axis's feet fall relative to the plate's cell boundaries.
+ * Re-exported from the canonical `BaseConfig` definition so the generator and
+ * the stored param can never describe different sets of values.
+ */
+export type { FootLattice };
+
+export {
+  DEFAULT_FRACTIONAL_EDGE,
+  DEFAULT_SOCKET_CELL_PLAN,
+  filledSocketCells,
+  forEachSocketCell,
+  resolveSocketCellPlan,
+  type FractionalEdge,
+  type SocketCellPlan,
+} from '@/shared/generation/socketCellPlan';
+
+/** Stable key fragment for a plan; empty for the older default. */
+export function socketCellPlanKey(plan: SocketCellPlan): string {
+  if (plan.halfSockets || (plan.latticeX === 'grid' && plan.latticeY === 'grid')) return '';
+  return `lat:${plan.latticeX}:${plan.latticeY}`;
+}
+
+/**
+ * Build a single socket cell solid at the origin using multi-section loft.
+ *
+ * The socket is a frustum-like solid whose cross-section shrinks with depth,
+ * following the standard Gridfinity tapered profile. Built as a ruled loft
+ * through 5 sections at the profile breakpoints (Z1..Z5 below): the top face
+ * that mates the bin body, a vertical clearance step, the end of the big taper,
+ * the vertical wall, and the inset bottom face.
+ *
+ * This approach avoids EdgeFinder limitations with non-square cells.
+ *
+ * @param cellW_mm Physical width of this cell in mm (after clearance)
+ * @param cellD_mm Physical depth of this cell in mm (after clearance)
+ */
+/**
+ * A prism of a cell socket's TOP face, rising `heightMm` from z=0.
+ *
+ * Lives here because the corner-radius clamp is the socket profile's, and a
+ * second copy of it is a ledge inside every cup.
+ */
+export function buildSocketTopPrism(cellW_mm: number, cellD_mm: number, heightMm: number): Shape3D {
+  const cornerR = footCornerRadius(cellW_mm, cellD_mm);
+  return (
+    drawRoundedRectangle(cellW_mm, cellD_mm, Math.max(cornerR, 0.1)).sketchOnPlane(
+      'XY',
+      0
+    ) as Sketch
+  ).extrude(heightMm);
+}
+
+export function buildSingleCellSocket(
+  cellW_mm: number,
+  cellD_mm: number,
+  socketHeight: number = SOCKET_HEIGHT
+): Shape3D {
+  const cornerR = footCornerRadius(cellW_mm, cellD_mm);
+
+  // Helper to create a rounded rect sketch at a given Z with a given inset
+  const sectionAt = (z: number, inset: number): Sketch => {
+    const { width, depth, radius } = safeSectionRect(
+      cellW_mm - 2 * inset,
+      cellD_mm - 2 * inset,
+      cornerR - inset
+    );
+    return drawRoundedRectangle(width, depth, radius).sketchOnPlane('XY', z) as Sketch;
+  };
+
+  // Ruled loft -- straight-line connections between corresponding points,
+  // matching the angular profile exactly.
+  const [first, ...rest] = footProfileFor(socketHeight).map(([depth, inset]) =>
+    sectionAt(-depth, inset)
+  );
+  return first.loftWith(rest, { ruled: true });
+}
+
+/**
+ * Build a simplified 3-section socket cell for preview rendering.
+ *
+ * Uses only 3 sections (top, mid, bottom) instead of the full 5-section
+ * profile. Visually similar but generates fewer triangles for faster
+ * preview updates. Export mode uses buildSingleCellSocket for full fidelity.
+ */
+export function buildSimplifiedCellSocket(
+  cellW_mm: number,
+  cellD_mm: number,
+  socketHeight: number = SOCKET_HEIGHT
+): Shape3D {
+  const cornerR = footCornerRadius(cellW_mm, cellD_mm);
+
+  const INSET_TOP = 0;
+  const INSET_BOT = SOCKET_TAPER_WIDTH;
+
+  const Z1 = 0;
+  const Z3 = -socketHeight;
+
+  const sectionAt = (z: number, inset: number): Sketch => {
+    const { width, depth, radius } = safeSectionRect(
+      cellW_mm - 2 * inset,
+      cellD_mm - 2 * inset,
+      cornerR - inset
+    );
+    return drawRoundedRectangle(width, depth, radius).sketchOnPlane('XY', z) as Sketch;
+  };
+
+  const s1 = sectionAt(Z1, INSET_TOP);
+  const s3 = sectionAt(Z3, INSET_BOT);
+
+  return s1.loftWith([s3], { ruled: true });
+}
+
+/**
+ * Get a single cell-socket solid for the given cell size, cloning a cached loft
+ * template instead of re-lofting. On a uniform grid every full cell is the same
+ * loft, so this turns a cold socket build from N lofts into 1 loft + (N−1)
+ * clones (mirrors the baseplate `getPocketTemplate`). The key is intrinsic
+ * (cell size + profile detail), so it's placement-invariant and shared across
+ * grids. The returned clone is owned by the caller — register + translate it;
+ * the cache keeps the original.
+ */
+export function getCellSocketTemplate(
+  cellW_mm: number,
+  cellD_mm: number,
+  forExport: boolean,
+  socketHeight: number
+): Shape3D {
+  const key = buildCacheKey(
+    'cell-socket-v1',
+    quantize(cellW_mm),
+    quantize(cellD_mm),
+    forExport,
+    ...(quantize(socketHeight) !== quantize(SOCKET_HEIGHT) ? [`sh${quantize(socketHeight)}`] : [])
+  );
+  const cached = getCellSocketTemplateCache(key);
+  if (cached) return cached;
+  const template = forExport
+    ? buildSingleCellSocket(cellW_mm, cellD_mm, socketHeight)
+    : buildSimplifiedCellSocket(cellW_mm, cellD_mm, socketHeight);
+  return setCellSocketTemplateCache(key, template);
+}
+
+/** Fuse all cell sockets, then cut all hole tools. Disposes replaced intermediates. */
+function batchFuseAndCut(cellSockets: Shape3D[], holeTools: Shape3D[]): Shape3D {
+  let result = unwrap(fuseAll(cellSockets as ValidSolid[]));
+  if (holeTools.length > 0) {
+    const preCut = result;
+    result = unwrap(cutAll(result, holeTools as ValidSolid[]));
+    if (preCut !== result) preCut.delete();
+  }
+  return result;
+}
+
+/**
+ * Build the segmented base socket grid for the bin.
+ *
+ * Decomposes the bin footprint into per-cell sockets (full 42mm or half 21mm cells),
+ * each with the standard Gridfinity tapered profile. This ensures proper baseplate
+ * interface for any half-bin dimension.
+ *
+ * Magnet/screw holes are placed at the standard 4-corner positions (±13mm from
+ * cell center) using the original cell decomposition, NOT the half-socket sub-cells.
+ * This ensures magnets align with the baseplate regardless of socket subdivision.
+ * A half foot keeps the part of that pattern it can hold — two holes on its long
+ * axis, or one centered — which is what a matching half pocket in this tool's
+ * baseplate places too. Against a third-party full-cell plate the centered hole
+ * lands ~2.5mm off that plate's lattice magnet: partial engagement, where the
+ * foot used to offer none.
+ *
+ * @param forExport If true, uses full 5-section socket profile. Preview uses 3-section.
+ */
+/**
+ * Cache key for the base socket shape produced by {@link buildBaseSocket}.
+ *
+ * Exposed so the tessellate stage can key a *mesh* cache off the exact same
+ * geometry identity the shape cache uses — without re-deriving (and risking
+ * drift from) the masking logic below.
+ */
+export function baseSocketShapeKey(
+  gridW: number,
+  gridD: number,
+  withMagnet: boolean,
+  withScrew: boolean,
+  magnetRadius: number,
+  magnetDepth: number,
+  screwRadius: number,
+  forExport: boolean,
+  plan: SocketCellPlan,
+  gridUnitMm: GridUnitInput,
+  cellMask?: CellMask,
+  fractionalEdge: FractionalEdge = DEFAULT_FRACTIONAL_EDGE,
+  anchor: MagnetAnchor = DEFAULT_MAGNET_ANCHOR,
+  holeStyle: MagnetHoleStyle = PLAIN_MAGNET_HOLE,
+  socketHeight: number = SOCKET_HEIGHT,
+  cornersOnly = false
+): string {
+  const usingMask = isPartialMask(cellMask);
+  return socketCacheKey(
+    gridW,
+    gridD,
+    withMagnet,
+    withScrew,
+    magnetRadius,
+    magnetDepth,
+    screwRadius,
+    forExport,
+    plan.halfSockets,
+    socketCellPlanKey(plan),
+    gridUnitMm,
+    usingMask ? hashMask(cellMask) : undefined,
+    fractionalEdge.x,
+    fractionalEdge.y,
+    anchor,
+    withMagnet ? magnetHoleStyleKey(holeStyle) : '',
+    socketHeight,
+    cornersOnly && (withMagnet || withScrew)
+  );
+}
+
+export function buildBaseSocket(
+  gridW: number,
+  gridD: number,
+  withMagnet: boolean,
+  withScrew: boolean,
+  magnetRadius: number,
+  magnetDepth: number,
+  screwRadius: number,
+  forExport = false,
+  plan: SocketCellPlan = DEFAULT_SOCKET_CELL_PLAN,
+  gridUnitMm: GridUnitInput = SIZE,
+  cellMask?: CellMask,
+  fractionalEdge: FractionalEdge = DEFAULT_FRACTIONAL_EDGE,
+  anchor: MagnetAnchor = DEFAULT_MAGNET_ANCHOR,
+  holeStyle: MagnetHoleStyle = PLAIN_MAGNET_HOLE,
+  socketHeight: number = SOCKET_HEIGHT,
+  cornersOnly = false
+): Shape3D {
+  const { x: unitX, y: unitY } = resolvePitch(gridUnitMm);
+
+  // Check socket cache -- skip entire build if params haven't changed
+  const key = baseSocketShapeKey(
+    gridW,
+    gridD,
+    withMagnet,
+    withScrew,
+    magnetRadius,
+    magnetDepth,
+    screwRadius,
+    forExport,
+    plan,
+    gridUnitMm,
+    cellMask,
+    fractionalEdge,
+    anchor,
+    holeStyle,
+    socketHeight,
+    cornersOnly
+  );
+  const cached = getSocketCache(key);
+  if (cached) {
+    return cached;
+  }
+
+  return withScope((scope: DisposalScope) => {
+    // Build and position each cell socket
+    const cellSockets: Shape3D[] = [];
+
+    for (const cell of filledSocketCells(
+      gridW,
+      gridD,
+      cellMask,
+      gridUnitMm,
+      plan,
+      fractionalEdge
+    )) {
+      const cellW_mm = cell.widthUnits * unitX - CLEARANCE;
+      const cellD_mm = cell.depthUnits * unitY - CLEARANCE;
+      // Clone a cached cell-socket template (simplified for preview, full for
+      // export) instead of re-lofting every cell. The clone is registered so
+      // scope disposes it; `translate` returns the positioned socket.
+      // NOTE: cellSockets (the translated results) are NOT scope-registered
+      // because fuseAll may return one of its inputs when given a single
+      // element. They're deleted manually.
+      const cellSocket = translate(
+        scope.register(getCellSocketTemplate(cellW_mm, cellD_mm, forExport, socketHeight)),
+        [cell.centerX, cell.centerY, 0]
+      );
+      cellSockets.push(cellSocket);
+    }
+
+    if (cellSockets.length === 0) {
+      throw new Error('Invalid grid dimensions: at least one cell required');
+    }
+
+    const holeTools: Shape3D[] = [];
+    if (withScrew || withMagnet) {
+      const cutoutFor = socketHoleCutters(scope, {
+        withMagnet,
+        withScrew,
+        magnetRadius,
+        magnetDepth,
+        screwRadius,
+        holeStyle,
+        socketHeight,
+      });
+      const sites = socketHoleSites(
+        gridW,
+        gridD,
+        withMagnet,
+        withScrew,
+        magnetRadius,
+        screwRadius,
+        gridUnitMm,
+        cellMask,
+        fractionalEdge,
+        anchor,
+        holeStyle,
+        cornersOnly
+      );
+      for (const site of sites) {
+        holeTools.push(translate(cutoutFor(site.chamfer), [site.x, site.y, -socketHeight]));
+      }
+    }
+
+    // Use booleanPipeline for small sockets (fuse cells → cut holes in one
+    // WASM call, skipping intermediate UnifySameDomain). For large grids, fall
+    // back to batch fuseAll/cutAll — compound booleans are faster than N
+    // sequential pipeline steps when there are many targets.
+    const totalSteps = cellSockets.length - 1 + holeTools.length;
+    let result: Shape3D;
+
+    if (totalSteps <= 20) {
+      const steps: BooleanPipelineStep[] = [
+        ...cellSockets.slice(1).map((s): BooleanPipelineStep => ({ op: 'fuse', tool: s })),
+        ...holeTools.map((t): BooleanPipelineStep => ({ op: 'cut', tool: t })),
+      ];
+      const pipelineResult = booleanPipeline(cellSockets[0], steps);
+
+      if (isOk(pipelineResult)) {
+        result = pipelineResult.value;
+      } else {
+        result = batchFuseAndCut(cellSockets, holeTools);
+      }
+    } else {
+      result = batchFuseAndCut(cellSockets, holeTools);
+    }
+
+    // Dispose consumed inputs (skip if result reuses a reference)
+    for (const s of cellSockets) {
+      if (s !== result) s.delete();
+    }
+    for (const t of holeTools) {
+      if (t !== result) t.delete();
+    }
+
+    return setSocketCache(key, result); // result NOT registered — survives scope
+  });
+}
+
+/**
+ * Build the feet under a bin's overhang region ({@link overhangFootCells}).
+ * The nominal feet (origin-centered) come from {@link buildBaseSocket}. Returns
+ * `null` when there's no overhang or every strip is sub-threshold. Caller fuses
+ * the result onto the base socket.
+ */
+export function buildOverhangFeet(
+  gridW: number,
+  gridD: number,
+  overhang: ResolvedOverhang,
+  gridUnitMm: GridUnitInput,
+  plan: SocketCellPlan,
+  forExport: boolean,
+  socketHeight: number = SOCKET_HEIGHT,
+  fractionalEdge: FractionalEdge = DEFAULT_FRACTIONAL_EDGE
+): Shape3D | null {
+  const frame = overhangFootCells(gridW, gridD, overhang, gridUnitMm, plan, fractionalEdge);
+  if (frame.length === 0) return null;
+  const { x: unitX, y: unitY } = resolvePitch(gridUnitMm);
+
+  return withScope((scope: DisposalScope) => {
+    const sockets: Shape3D[] = frame.map((cell) => {
+      const cellW_mm = cell.widthUnits * unitX - CLEARANCE;
+      const cellD_mm = cell.depthUnits * unitY - CLEARANCE;
+      return translate(
+        scope.register(getCellSocketTemplate(cellW_mm, cellD_mm, forExport, socketHeight)),
+        [cell.centerX, cell.centerY, 0]
+      );
+    });
+    const result = unwrap(fuseAll(sockets as ValidSolid[]));
+    for (const s of sockets) {
+      if (s !== result) s.delete();
+    }
+    return result; // NOT registered — survives scope
+  });
+}

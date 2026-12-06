@@ -1,0 +1,22 @@
+{
+  "$schema": "https://unpkg.com/knip@latest/schema.json",
+  "ignoreDependencies": ["axe-core", "events", "@posthog/cli"],
+  "ignoreBinaries": ["ffmpeg", "cwebp"],
+  "exclude": ["exports", "types", "duplicates"],
+  "workspaces": {
+    ".": {
+      "entry": ["api/**/*.ts", "scripts/**/*.ts", "src/agent/server.ts"],
+      "project": ["src/**/*.{ts,tsx}", "api/**/*.ts", "scripts/**/*.ts"],
+      "ignore": ["src/test/**", "**/index.ts"],
+      "vite": {
+        "config": ["vite.config.ts"]
+      },
+      "vitest": {
+        "config": ["vite.config.ts", "vitest.config.ts"]
+      },
+      "playwright": {
+        "config": ["playwright.config.ts"]
+      }
+    }
+  }
+}

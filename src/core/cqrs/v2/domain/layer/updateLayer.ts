@@ -1,0 +1,64 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+/**
+ * Update layer fields. height is held to whole units under the drawer inside
+ * handle() so the event payload's `changes.height` always equals the value
+ * that lands. It is only the default for new bins, so no placed bin moves.
+ */
+
+import type { Result, LayoutError } from '@/core/result';
+import { ok, err, layoutInvalidOperation } from '@/core/result';
+import { wholeLayerHeight } from '@/core/constants';
+import type { Layer, LayerId } from '@/core/types';
+import { layerId as toLayerId, heightUnits } from '@/core/types';
+import { defineCommand } from '../../defineCommand';
+import { layerUpdateSchema } from '@/core/cqrs/validation/schemas';
+
+function capturePrevious(layer: Layer, changes: Partial<Layer>): Partial<Layer> {
+  const previous: Partial<Layer> = {};
+  for (const key of Object.keys(changes) as Array<keyof Layer>) {
+    (previous as Record<string, unknown>)[key as string] = layer[key];
+  }
+  return previous;
+}
+
+export const updateLayer = defineCommand({
+  type: 'layer.update',
+  aggregate: 'layout',
+  aggregateId: () => 'layout',
+  payload: layerUpdateSchema,
+  emitted: 'layer.updated',
+  schemaVersion: 1,
+  middleware: { undoCapture: true, validate: true, analytics: true },
+  handle: (
+    payload,
+    ctx
+  ): Result<
+    {
+      value: undefined;
+      event: { payload: { id: LayerId; changes: Partial<Layer>; previous: Partial<Layer> } };
+    },
+    LayoutError
+  > => {
+    const id = toLayerId(payload.id);
+    const layout = ctx.aggregate;
+    const existing = layout.layers.find((l) => l.id === id);
+    if (!existing) {
+      return err(layoutInvalidOperation('updateLayer', `Layer ${id} not found`));
+    }
+
+    const changes: Partial<Layer> = {};
+    if (payload.updates.name !== undefined) changes.name = payload.updates.name;
+    if (payload.updates.height !== undefined) {
+      changes.height = heightUnits(wholeLayerHeight(payload.updates.height, layout.drawer.height));
+    }
+
+    return ok({
+      value: undefined,
+      event: { payload: { id, changes, previous: capturePrevious(existing, changes) } },
+    });
+  },
+  apply: (event, draft) => {
+    const layer = draft.layers.find((l) => l.id === event.payload.id);
+    if (layer) Object.assign(layer, event.payload.changes);
+  },
+});

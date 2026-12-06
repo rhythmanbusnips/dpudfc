@@ -1,0 +1,1236 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useLayoutStore } from '@/core/store';
+import { DEFAULT_SETTINGS, useSettingsStore } from '@/core/store/settings';
+import { useHistoryStore } from '@/core/cqrs/undo/historyStore';
+import { layoutId } from '@/core/types';
+import { createTestLayout, resetAllStores } from '@/test/testUtils';
+import { useAskAiStore } from '../../store/askAiStore';
+import { chatSession, chatSnapshot } from '../../utils/askAiChat';
+import type { CheckFinding } from '@/agent/contract';
+import { CheckUnavailable } from '../../adapter';
+import { useAskAiPrefs } from '../../store/askAiPrefs';
+import { useAskAiPhoto } from '../../store/askAiPhoto';
+import type { AskAiMode } from '../../utils/askAiMode';
+import { AskAiPanel } from './AskAiPanel';
+
+const sse = (events: [string, unknown][]): Response =>
+  new Response(events.map(([e, d]) => `event: ${e}\ndata: ${JSON.stringify(d)}\n\n`).join(''), {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+
+const input = {
+  summary: 'Add a bin for M3 screws',
+  ops: [
+    {
+      op: 'addBin',
+      ref: 'm3',
+      layer: { id: 'layer1' },
+      x: 3,
+      y: 0,
+      width: 1,
+      depth: 1,
+      height: 3,
+      label: 'M3 screws',
+    },
+  ],
+};
+const call = { type: 'tool_use', id: 'toolu_c', name: 'propose_changes', input };
+// The title of a chat is one more request, and these tests count the requests.
+vi.mock('../../utils/chatTitle', () => ({ nameChat: () => Promise.resolve() }));
+
+const fetchMock = vi.fn<typeof fetch>();
+// A request that streams until Stop aborts it.
+const hanging = () =>
+  fetchMock.mockImplementationOnce(
+    (_url, init) =>
+      new Promise((_resolve, reject) =>
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+      )
+  );
+const bodyOf = (n: number): Record<string, unknown> =>
+  JSON.parse(fetchMock.mock.calls[n]?.[1]?.body as string) as Record<string, unknown>;
+
+beforeEach(() => {
+  resetAllStores();
+  sessionStorage.clear();
+  fetchMock.mockReset();
+  vi.stubGlobal('fetch', fetchMock);
+  useLayoutStore.setState({ layout: createTestLayout(), activeLayoutId: layoutId('desk') });
+  act(() => chatSession().newChat());
+  useAskAiStore.setState({ draft: '', resting: false, rest: null });
+  localStorage.removeItem('gridfinity:ask-ai-photos');
+  useAskAiPrefs.setState({ photosAllowed: false, readsAlways: false, readsChat: false });
+  useAskAiPhoto.getState().remove();
+});
+
+describe('AskAiPanel', () => {
+  it('draws a plan from a condensed answer when a later answer shows it again', async () => {
+    const plan = {
+      handle: '0a1b2c3d',
+      title: 'Screws',
+      grid: { width: 2, depth: 1 },
+      bins: [],
+      stashed: [],
+      link: 'https://gridfinitylayouttool.com/#plan=v1.abc',
+    };
+    const signature = (question: string) => question.charCodeAt(1).toString(16).repeat(32);
+    const size = { used: 1_000, budget: 150_000, bodyLimit: 524_288 };
+    const reply = (question: string, text: string, before: [string, unknown][] = []) =>
+      sse([
+        ...before,
+        ['message', { content: [{ type: 'text', text }] }],
+        [
+          'done',
+          {
+            turn: {
+              question,
+              page: 'app/layout',
+              locale: 'en',
+              v: 2,
+              signature: signature(question),
+            },
+            size,
+          },
+        ],
+      ]);
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    fetchMock.mockResolvedValueOnce(reply('Q0?', 'Here:\n[[plan:0a1b2c3d]]', [['plan', { plan }]]));
+    await act(() => chatSession().ask('Q0?', 'app/layout'));
+    for (const question of ['Q1?', 'Q2?', 'Q3?', 'Q4?']) {
+      fetchMock.mockResolvedValueOnce(reply(question, 'Yes.'));
+      await act(() => chatSession().ask(question, 'app/layout'));
+    }
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          summary: { text: 'A 2 x 1 plan.', tokens: 900, signature: 'f'.repeat(64) },
+          turns: ['Q1?', 'Q2?', 'Q3?', 'Q4?'].map((question) => ({
+            question,
+            page: 'app/layout',
+            locale: 'en',
+            v: 2,
+            signature: `e${signature(question).slice(1)}`,
+            messages: [[{ type: 'text', text: 'Yes.' }]],
+          })),
+          size,
+        }),
+        { headers: { 'content-type': 'application/json' } }
+      )
+    );
+    await act(async () => {
+      await chatSession().compact();
+    });
+    fetchMock.mockResolvedValueOnce(reply('Q5?', 'Again:\n[[plan:0a1b2c3d]]'));
+    await act(() => chatSession().ask('Q5?', 'app/layout'));
+    expect(await screen.findAllByText(/2 × 1 units/)).not.toHaveLength(0);
+  });
+
+  it('sends a tapped reply as the next question, and holds the replies while the composer has text', async () => {
+    const asked = 'Tall or flat?\n\n[[reply:Tall]]\n[[reply:Flat]]';
+    const reply = (text: string, question: string) =>
+      sse([
+        ['message', { content: [{ type: 'text', text }] }],
+        [
+          'done',
+          {
+            turn: { question, page: 'app/layout', locale: 'en', signature: 'b'.repeat(64) },
+          },
+        ],
+      ]);
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    fetchMock.mockResolvedValueOnce(reply(asked, 'A pen bin'));
+    await act(() => chatSession().ask('A pen bin', 'app/layout'));
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: 'My own words' } });
+    expect(screen.queryByRole('group', { name: 'Answers to “Tall or flat?”' })).toBeNull();
+    fireEvent.change(field, { target: { value: '' } });
+    fetchMock.mockResolvedValueOnce(reply('A flat bin.', 'Flat'));
+    const chip = await screen.findByRole('button', { name: 'Flat' });
+    chip.focus();
+    fireEvent.click(chip);
+    await screen.findByText('A flat bin.');
+    expect(bodyOf(1)).toMatchObject({ op: 'ask', question: 'Flat' });
+    expect(screen.queryByRole('group', { name: /Answers to/ })).toBeNull();
+    expect(field).toHaveFocus();
+  });
+
+  it('holds the replies while a photo waits in the composer or the panel rests', async () => {
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    fetchMock.mockResolvedValueOnce(
+      sse([
+        [
+          'message',
+          { content: [{ type: 'text', text: 'Tall or flat?\n[[reply:Tall]]\n[[reply:Flat]]' }] },
+        ],
+        [
+          'done',
+          { turn: { question: 'Q?', page: 'app/layout', locale: 'en', signature: 'c'.repeat(64) } },
+        ],
+      ])
+    );
+    await act(() => chatSession().ask('Q?', 'app/layout'));
+    const group = () => screen.queryByRole('group', { name: 'Answers to “Tall or flat?”' });
+    expect(group()).not.toBeNull();
+    act(() => useAskAiPhoto.setState({ photo: { data: '/9j/AAAA', width: 64, height: 48 } }));
+    expect(group()).toBeNull();
+    act(() => useAskAiPhoto.setState({ photo: null, preparing: true }));
+    expect(group()).toBeNull();
+    act(() => useAskAiPhoto.setState({ preparing: false }));
+    act(() => useAskAiStore.setState({ resting: true }));
+    expect(group()).toBeNull();
+  });
+
+  it('offers starter questions in an empty chat', () => {
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    expect(screen.getByText('Add a 1 × 1 bin for M3 screws to this layout.')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Your question' })).toHaveFocus();
+  });
+
+  it('previews a change on the open layout, applies it as one undo step, and shows a label', async () => {
+    const jump = vi.fn();
+    const findControl = (label: string) => (label === 'Half-grid mode' ? jump : null);
+    render(
+      <AskAiPanel
+        variant="docked"
+        mode="layout"
+        onClose={() => undefined}
+        findControl={findControl}
+      />
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      sse([
+        ['message', { content: [call] }],
+        [
+          'step',
+          { id: 'toolu_c', kind: 'change', state: 'waiting', label: 'x', key: 'proposeChanges' },
+        ],
+        ['pending', { calls: [{ id: 'toolu_c', name: 'propose_changes', input }], pending: {} }],
+      ])
+    );
+    fireEvent.change(screen.getByRole('textbox', { name: 'Your question' }), {
+      target: { value: 'Add M3 screws' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    const card = await screen.findByRole('group', { name: input.summary });
+    expect(card).toHaveTextContent('Proposed change');
+    expect(bodyOf(0)).toMatchObject({ op: 'ask', door: 'app', page: 'app/layout' });
+    expect(card).toHaveTextContent('1 bin 1 × 1 × 3u');
+    expect(card).toHaveTextContent('M3 screws');
+    expect(screen.getByRole('img', { name: 'The layout after the changes' })).toBeInTheDocument();
+
+    const before = useLayoutStore.getState().layout.bins.length;
+    const undoBefore = useHistoryStore.getState().past.length;
+    fetchMock.mockResolvedValueOnce(
+      sse([
+        [
+          'message',
+          {
+            content: [
+              { type: 'text', text: 'Added. Turn on [[ui:Half-grid mode]] for half bins.' },
+            ],
+          },
+        ],
+        [
+          'done',
+          {
+            turn: {
+              question: 'Add M3 screws',
+              page: 'app/layout',
+              locale: 'en',
+              signature: 'a'.repeat(64),
+            },
+          },
+        ],
+      ])
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+
+    const label = await screen.findByRole('button', { name: 'Half-grid mode' });
+    expect(useLayoutStore.getState().layout.bins).toHaveLength(before + 1);
+    expect(useHistoryStore.getState().past).toHaveLength(undoBefore + 1);
+    expect(bodyOf(1)).toMatchObject({
+      op: 'resume',
+      door: 'app',
+      results: [{ callId: 'toolu_c', status: 'shared', data: { outcome: 'applied' } }],
+    });
+    expect(screen.getByRole('button', { name: 'Prepared changes' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Applied' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument();
+    fireEvent.click(label);
+    expect(jump).toHaveBeenCalledOnce();
+  });
+
+  it('follows a notice to the end of the chat, as it follows an answer', async () => {
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    const scroller = document.querySelector<HTMLElement>('[data-keep-scroll]');
+    if (!scroller) throw new Error('no scroller');
+    let height = 500;
+    let top = 0;
+    Object.defineProperty(scroller, 'clientHeight', { get: () => 400 });
+    Object.defineProperty(scroller, 'scrollHeight', { get: () => height });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => top,
+      set: (value: number) => {
+        top = Math.min(value, height - 400);
+      },
+    });
+    let fail: (error: Error) => void = () => undefined;
+    fetchMock.mockReturnValueOnce(
+      new Promise<Response>((_, reject) => {
+        fail = reject;
+      })
+    );
+    let asked: Promise<unknown> = Promise.resolve();
+    await act(async () => {
+      asked = chatSession().ask('Q?', 'app/layout');
+      await Promise.resolve();
+    });
+    expect(top).toBe(100);
+    height = 600;
+    await act(async () => {
+      fail(new Error('down'));
+      await asked;
+    });
+    expect(screen.getByText(/Ask AI did not answer/)).toBeInTheDocument();
+    expect(top).toBe(200);
+  });
+
+  it('keeps the end of the chat in view when the question field takes room from it', () => {
+    const resized: (() => void)[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(onResize: () => void) {
+          resized.push(onResize);
+        }
+        observe(): void {}
+        disconnect(): void {}
+      }
+    );
+    let clientHeight = 400;
+    let top = 600;
+    const heights = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockImplementation(() => clientHeight);
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    const scroller = document.querySelector<HTMLElement>('[data-keep-scroll]');
+    if (!scroller) throw new Error('no scroller');
+    Object.defineProperty(scroller, 'scrollHeight', { get: () => 1000 });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => top,
+      set: (value: number) => {
+        top = Math.min(value, 1000 - clientHeight);
+      },
+    });
+    clientHeight = 340;
+    for (const onResize of resized) onResize();
+    expect(top).toBe(660);
+    // A reader who scrolled up to read stays there.
+    top = 100;
+    clientHeight = 300;
+    for (const onResize of resized) onResize();
+    expect(top).toBe(100);
+    heights.mockRestore();
+    vi.unstubAllGlobals();
+  });
+
+  it('runs /help in the app, and names a command that it does not know', () => {
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: '/help' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    const card = screen.getByRole('region', { name: 'What Ask AI can do here' });
+    expect(field).toHaveValue('');
+    // In a new chat the card takes the place of the start text, which says the same.
+    expect(screen.queryByRole('heading', { name: 'Ask about this layout' })).toBeNull();
+    within(card).getByRole('button', { name: 'Close' }).focus();
+    fireEvent.click(within(card).getByRole('button', { name: 'Close' }));
+    expect(screen.getByRole('heading', { name: 'Ask about this layout' })).toBeInTheDocument();
+    expect(field).toHaveFocus();
+    fireEvent.change(field, { target: { value: '/wipe' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(screen.getByRole('alert')).toHaveTextContent('There is no /wipe command here.');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('names the part of the tool on screen as the reader asks, from the adapter', async () => {
+    let section = 'app/designer/shape';
+    const adapter = { place: () => section, openDesign: () => null };
+    render(
+      <AskAiPanel variant="docked" mode="designer" onClose={() => undefined} adapter={adapter} />
+    );
+    section = 'app/designer/interior';
+    fetchMock.mockResolvedValueOnce(
+      sse([['message', { content: [{ type: 'text', text: 'Like this.' }] }]])
+    );
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: 'How deep?' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    await screen.findAllByText('How deep?');
+    expect(bodyOf(0)).toMatchObject({ page: 'app/designer/interior' });
+  });
+
+  it("fits the starters to the tool's situation, and runs its checks from the check starter", async () => {
+    const finding: CheckFinding = { code: 'binsInStash', severity: 'problem', count: 2 };
+    const adapter = {
+      place: () => 'app/layout',
+      openDesign: () => null,
+      check: vi.fn(() => Promise.resolve([finding])),
+      situation: { subscribe: () => () => undefined, get: () => 'stash' as const },
+    };
+    render(
+      <AskAiPanel variant="docked" mode="layout" onClose={() => undefined} adapter={adapter} />
+    );
+    fetchMock.mockResolvedValueOnce(
+      sse([['message', { content: [{ type: 'text', text: 'Two bins are in the stash.' }] }]])
+    );
+    expect(
+      screen.getByRole('button', { name: 'Find room on the grid for the bins in my stash.' })
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Check this layout for problems.' }));
+    await screen.findAllByText('/check');
+    expect(adapter.check).toHaveBeenCalledOnce();
+    expect(bodyOf(0)).toMatchObject({
+      question: '/check',
+      command: { name: 'check', mode: 'layout', findings: [finding] },
+    });
+  });
+
+  it('sends why an answer was bad on its trace, and shows no thumbs with Help improve off', async () => {
+    const traceId = '00000000-0000-4000-8000-000000000002';
+    fetchMock.mockResolvedValueOnce(
+      sse([
+        ['start', { traceId }],
+        ['message', { content: [{ type: 'text', text: 'Use a 2x3 bin.' }] }],
+        [
+          'done',
+          { turn: { question: 'Q?', page: 'app/layout', locale: 'en', signature: 'a'.repeat(64) } },
+        ],
+      ])
+    );
+    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    await act(() => chatSession().ask('Q?', 'app/layout'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Bad answer' }));
+    expect(bodyOf(1)).toMatchObject({ op: 'feedback', traceId, value: -1, analytics: true });
+    expect(bodyOf(1)).not.toHaveProperty('reason');
+    fireEvent.click(screen.getByRole('button', { name: 'Wrong' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Add a note (optional)' }), {
+      target: { value: 'My drawer is 3 wide.' },
+    });
+    // The first send meets the hourly limit: the card says so and keeps the note.
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 429 }));
+    fireEvent.click(screen.getByRole('button', { name: 'Send feedback' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your feedback did not arrive.');
+    fireEvent.click(screen.getByRole('button', { name: 'Send feedback' }));
+    expect(await screen.findByText(/^Thanks\./)).toBeInTheDocument();
+    for (const call of [2, 3]) {
+      expect(bodyOf(call)).toMatchObject({
+        op: 'feedback',
+        traceId,
+        value: -1,
+        reason: 'wrong',
+        note: 'My drawer is 3 wide.',
+      });
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    act(() =>
+      useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, analyticsEnabled: false } })
+    );
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Bad answer' })).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('runs the tool checks for /check and sends their findings with the question', async () => {
+    const finding: CheckFinding = {
+      code: 'pieceOverBed',
+      severity: 'problem',
+      count: 1,
+      names: ['A1'],
+    };
+    const adapter = {
+      place: () => 'app/baseplate',
+      openDesign: () => null,
+      check: vi.fn(() => Promise.resolve([finding])),
+    };
+    render(
+      <AskAiPanel variant="docked" mode="baseplate" onClose={() => undefined} adapter={adapter} />
+    );
+    fetchMock.mockResolvedValueOnce(
+      sse([['message', { content: [{ type: 'text', text: 'One piece is too big.' }] }]])
+    );
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: '/check' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    await screen.findAllByText('/check');
+    expect(adapter.check).toHaveBeenCalledOnce();
+    expect(bodyOf(0)).toMatchObject({
+      question: '/check',
+      command: { name: 'check', mode: 'baseplate', findings: [finding] },
+    });
+  });
+
+  it('drops a check that ends after New chat, and sends nothing', async () => {
+    let finish: (findings: CheckFinding[]) => void = () => undefined;
+    const adapter = {
+      place: () => 'app/layout',
+      openDesign: () => null,
+      check: vi.fn(() => new Promise<CheckFinding[]>((resolve) => (finish = resolve))),
+    };
+    useAskAiPrefs.getState().allowReadsForChat();
+    fetchMock.mockResolvedValueOnce(
+      sse([['message', { content: [{ type: 'text', text: 'Hi.' }] }]])
+    );
+    render(
+      <AskAiPanel variant="docked" mode="layout" onClose={() => undefined} adapter={adapter} />
+    );
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: 'Hello?' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    await screen.findAllByText('Hello?');
+    fireEvent.change(field, { target: { value: '/check' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    fireEvent.click(screen.getAllByRole('button', { name: 'New chat' })[0]);
+    finish([{ code: 'binsInStash', severity: 'warning', count: 1, names: ['Spare'] }]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('says when there is nothing to check here, and sends nothing', async () => {
+    const adapter = {
+      place: () => 'app/designer',
+      openDesign: () => null,
+      check: vi.fn(() => Promise.reject(new CheckUnavailable())),
+    };
+    render(
+      <AskAiPanel variant="docked" mode="designer" onClose={() => undefined} adapter={adapter} />
+    );
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: '/check' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(await screen.findByRole('alert')).toHaveTextContent('There is nothing to check here');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('drops a check that a newer question passes', async () => {
+    let finish: (findings: CheckFinding[]) => void = () => undefined;
+    const adapter = {
+      place: () => 'app/layout',
+      openDesign: () => null,
+      check: vi.fn(() => new Promise<CheckFinding[]>((resolve) => (finish = resolve))),
+    };
+    fetchMock.mockResolvedValueOnce(
+      sse([['message', { content: [{ type: 'text', text: 'Hi.' }] }]])
+    );
+    render(
+      <AskAiPanel variant="docked" mode="layout" onClose={() => undefined} adapter={adapter} />
+    );
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: '/check' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    fireEvent.change(field, { target: { value: 'Hello?' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    await screen.findAllByText('Hello?');
+    finish([]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('says when the checks could not run, and sends nothing', async () => {
+    const adapter = {
+      place: () => 'app/layout',
+      openDesign: () => null,
+      check: vi.fn(() => Promise.reject(new Error('offline'))),
+    };
+    render(
+      <AskAiPanel variant="docked" mode="layout" onClose={() => undefined} adapter={adapter} />
+    );
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: '/check' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(await screen.findByRole('alert')).toHaveTextContent('The checks could not run');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  describe('Retry on a /check', () => {
+    const stale: CheckFinding = { code: 'plateOverDrawer', severity: 'problem', mm: 252 };
+    const turn = { question: '/check', page: 'app/baseplate', locale: 'en', v: 2 };
+    const reply = () =>
+      fetchMock.mockResolvedValueOnce(
+        sse([
+          ['message', { content: [{ type: 'text', text: 'The plate is too big.' }] }],
+          ['done', { turn: { ...turn, signature: 'c'.repeat(64) } }],
+        ])
+      );
+
+    async function checked(check: () => Promise<CheckFinding[]>): Promise<void> {
+      const adapter = { place: () => 'app/baseplate', openDesign: () => null, check };
+      render(
+        <AskAiPanel variant="docked" mode="baseplate" onClose={() => undefined} adapter={adapter} />
+      );
+      reply();
+      const field = screen.getByRole('textbox', { name: 'Your question' });
+      fireEvent.change(field, { target: { value: '/check' } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await screen.findByText('The plate is too big.');
+    }
+
+    it('runs the checks again, so the findings are of the tool as it is now', async () => {
+      const check = vi
+        .fn<() => Promise<CheckFinding[]>>()
+        .mockResolvedValueOnce([stale])
+        .mockResolvedValueOnce([]);
+      await checked(check);
+      reply();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(bodyOf(1)).toMatchObject({
+        question: '/check',
+        command: { name: 'check', mode: 'baseplate', findings: [] },
+      });
+    });
+
+    it('asks nothing and says so when the checks cannot run now', async () => {
+      const check = vi
+        .fn<() => Promise<CheckFinding[]>>()
+        .mockResolvedValueOnce([stale])
+        .mockRejectedValueOnce(new Error('offline'));
+      await checked(check);
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('The checks could not run');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('The plate is too big.')).toBeInTheDocument();
+    });
+
+    it('clears the error of a failed Retry when a later Retry runs', async () => {
+      const check = vi
+        .fn<() => Promise<CheckFinding[]>>()
+        .mockResolvedValueOnce([stale])
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValueOnce([]);
+      await checked(check);
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      await screen.findByRole('alert');
+      reply();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(bodyOf(1)).toMatchObject({ command: { name: 'check', findings: [] } });
+    });
+  });
+
+  it('asks before reads again after New chat, unless the reader chose Always allow', async () => {
+    useAskAiPrefs.getState().allowReadsForChat();
+    fetchMock.mockResolvedValueOnce(
+      sse([['message', { content: [{ type: 'text', text: 'Hi.' }] }]])
+    );
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: 'Hello?' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    await screen.findAllByText('Hello?');
+    fireEvent.click(screen.getAllByRole('button', { name: 'New chat' })[0]);
+    expect(useAskAiPrefs.getState().readsChat).toBe(false);
+  });
+
+  it('sends /plan with its drawer, and says what it needs without a size', async () => {
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: '/plan spices' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(screen.getByRole('alert')).toHaveTextContent('Give the drawer size after /plan');
+    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValueOnce(
+      sse([['message', { content: [{ type: 'text', text: 'Planned.' }] }]])
+    );
+    fireEvent.change(field, { target: { value: '/plan 6x4 screws' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    await screen.findAllByText('/plan 6x4 screws');
+    expect(bodyOf(0)).toMatchObject({
+      question: '/plan 6x4 screws',
+      command: { name: 'plan', width: 6, depth: 4, unit: 'u', holds: 'screws' },
+    });
+  });
+
+  it('holds the question of a scan from the first paint, while the photo of the scan is on the way', () => {
+    const question = 'Cut a pocket for each tool in this scan.';
+    useAskAiPrefs.setState({ photosAllowed: true });
+    useAskAiStore.setState({
+      draft: question,
+      scan: {
+        file: new Blob(['scan']),
+        scene: { shapes: [], units: 'mm', card: null, grid: null, reference: null },
+        width: 1280,
+        height: 960,
+      },
+    });
+
+    render(<AskAiPanel variant="docked" mode="designer" onClose={() => undefined} />);
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.keyDown(field, { key: 'Enter' });
+
+    expect(useAskAiStore.getState().scan).toBeNull();
+    expect(useAskAiPhoto.getState().preparing).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(field).toHaveValue(question);
+  });
+
+  it('asks once on this device before a photo goes, then sends it with its question', async () => {
+    const photo = { data: '/9j/AAAA', width: 640, height: 480 };
+    useAskAiPrefs.setState({ photosAllowed: false });
+    useAskAiPhoto.setState({ photo, preparing: true });
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: 'What is this tool?' } });
+    // A photo that is still being made ready holds the question back.
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(screen.queryByRole('group', { name: /photos that you send/ })).not.toBeInTheDocument();
+    act(() => useAskAiPhoto.setState({ preparing: false }));
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const card = screen.getByRole('group', { name: 'Ask AI sees the photos that you send' });
+    // The card asks in the chat and leaves the focus in the field.
+    expect(card).toBeInTheDocument();
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue('What is this tool?');
+    // An edit ends the card; Send shows it again.
+    fireEvent.change(field, { target: { value: 'What is this tool?!' } });
+    expect(screen.queryByRole('group', { name: /photos that you send/ })).not.toBeInTheDocument();
+    fireEvent.change(field, { target: { value: 'What is this tool?' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(field).toHaveValue('What is this tool?');
+    expect(useAskAiPhoto.getState().photo).toEqual(photo);
+    expect(useAskAiPrefs.getState().photosAllowed).toBe(false);
+
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(sse([['message', { content: [{ type: 'text', text: 'A caliper.' }] }]]))
+    );
+    fireEvent.keyDown(field, { key: 'Enter' });
+    fireEvent.click(screen.getByRole('button', { name: 'Send photos to Ask AI' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    expect(bodyOf(0)).toMatchObject({
+      question: 'What is this tool?',
+      photo: { mediaType: 'image/jpeg', data: '/9j/AAAA' },
+    });
+    expect(useAskAiPrefs.getState().photosAllowed).toBe(true);
+    expect(useAskAiPhoto.getState().photo).toBeNull();
+    expect(screen.queryByRole('group', { name: /photos that you send/ })).not.toBeInTheDocument();
+    expect(screen.getAllByRole('img', { name: 'Your photo' })).toHaveLength(1);
+
+    useAskAiPhoto.setState({ photo });
+    fireEvent.change(field, { target: { value: 'And this one?' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(bodyOf(1)).toMatchObject({ question: 'And this one?', photo: { data: '/9j/AAAA' } });
+  });
+
+  it('holds the photo card while an answer streams, and ends it on a tool switch or New chat', async () => {
+    useAskAiPhoto.setState({ photo: { data: '/9j/AAAA', width: 64, height: 48 } });
+    const { rerender } = render(
+      <AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />
+    );
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: 'What is this tool?' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    const send = screen.getByRole('button', { name: 'Send photos to Ask AI' });
+    // An Apply in flight holds the session with no answer live yet: Send keeps the card.
+    const busy = vi.spyOn(chatSession(), 'busy').mockReturnValue(true);
+    fireEvent.click(send);
+    busy.mockRestore();
+    expect(useAskAiPrefs.getState().photosAllowed).toBe(false);
+    expect(screen.getByRole('group', { name: /photos that you send/ })).toBeInTheDocument();
+    hanging();
+    act(() => void chatSession().ask('Something else?', 'app/layout'));
+    expect(send).toBeDisabled();
+    fireEvent.click(send);
+    expect(field).toHaveValue('What is this tool?');
+    expect(useAskAiPrefs.getState().photosAllowed).toBe(false);
+    act(() => chatSession().stop());
+    await waitFor(() => expect(chatSession().busy()).toBe(false));
+    rerender(<AskAiPanel variant="docked" mode="designer" onClose={() => undefined} />);
+    expect(screen.queryByRole('group', { name: /photos that you send/ })).not.toBeInTheDocument();
+    rerender(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    expect(screen.queryByRole('group', { name: /photos that you send/ })).not.toBeInTheDocument();
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(screen.getByRole('group', { name: /photos that you send/ })).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole('button', { name: 'New chat' })[0]);
+    expect(screen.queryByRole('group', { name: /photos that you send/ })).not.toBeInTheDocument();
+  });
+
+  it('runs /check again after the photo card, so the findings are of the tool as it is then', async () => {
+    const finding = (count: number): CheckFinding => ({
+      code: 'pieceOverBed',
+      severity: 'problem',
+      count,
+      names: [],
+    });
+    const check = vi
+      .fn()
+      .mockResolvedValueOnce([finding(1)])
+      .mockResolvedValueOnce([finding(2)]);
+    const adapter = { place: () => 'app/baseplate', openDesign: () => null, check };
+    useAskAiPhoto.setState({ photo: { data: '/9j/AAAA', width: 64, height: 48 } });
+    render(
+      <AskAiPanel variant="docked" mode="baseplate" onClose={() => undefined} adapter={adapter} />
+    );
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: '/check' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    const send = await screen.findByRole('button', { name: 'Send photos to Ask AI' });
+    // The question waits in the field, so a card that goes without a send loses nothing.
+    expect(field).toHaveValue('/check');
+    fireEvent.click(send);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(bodyOf(0)).toMatchObject({ command: { findings: [finding(2)] }, photo: {} });
+  });
+
+  it('puts the question and the photo back when the session does not take the question', async () => {
+    const photo = { data: '/9j/AAAA', width: 64, height: 48 };
+    useAskAiPrefs.setState({ photosAllowed: true });
+    useAskAiPhoto.setState({ photo });
+    let refuse: (taken: boolean) => void = () => undefined;
+    const ask = vi
+      .spyOn(chatSession(), 'ask')
+      .mockImplementation(() => new Promise<boolean>((resolve) => (refuse = resolve)));
+    try {
+      render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+      const field = screen.getByRole('textbox', { name: 'Your question' });
+      fireEvent.change(field, { target: { value: 'What is this tool?' } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      expect(field).toHaveValue('');
+      expect(useAskAiPhoto.getState().photo).toBeNull();
+      // Stop during the compaction before an ask ends it with no exchange.
+      await act(async () => refuse(false));
+      expect(field).toHaveValue('What is this tool?');
+      expect(useAskAiPhoto.getState().photo).toEqual(photo);
+
+      // A newer edit and a newer pick stay as the reader left them.
+      fireEvent.keyDown(field, { key: 'Enter' });
+      fireEvent.change(field, { target: { value: 'Newer' } });
+      const newer = { data: '/9j/BBBB', width: 64, height: 48 };
+      act(() => {
+        // A newer pick counts as one, as `attach` does.
+        useAskAiPhoto.getState().remove();
+        useAskAiPhoto.setState({ photo: newer });
+      });
+      await act(async () => refuse(false));
+      expect(field).toHaveValue('Newer');
+      expect(useAskAiPhoto.getState().photo).toEqual(newer);
+
+      // A field that the reader typed in and cleared again stays clear.
+      fireEvent.keyDown(field, { key: 'Enter' });
+      fireEvent.change(field, { target: { value: 'x' } });
+      fireEvent.change(field, { target: { value: '' } });
+      await act(async () => refuse(false));
+      expect(field).toHaveValue('');
+    } finally {
+      ask.mockRestore();
+    }
+  });
+
+  it('holds a /check whose findings arrive while a new photo is made ready', async () => {
+    let found: (findings: CheckFinding[]) => void = () => undefined;
+    const check = vi.fn(() => new Promise<CheckFinding[]>((resolve) => (found = resolve)));
+    const adapter = { place: () => 'app/baseplate', openDesign: () => null, check };
+    useAskAiPrefs.setState({ photosAllowed: true });
+    useAskAiPhoto.setState({ photo: { data: '/9j/AAAA', width: 64, height: 48 } });
+    render(
+      <AskAiPanel variant="docked" mode="baseplate" onClose={() => undefined} adapter={adapter} />
+    );
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: '/check' } });
+    // A command waits too, before its checks run.
+    act(() => useAskAiPhoto.setState({ preparing: true }));
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(check).not.toHaveBeenCalled();
+    act(() => useAskAiPhoto.setState({ preparing: false }));
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(check).toHaveBeenCalledOnce();
+    act(() => useAskAiPhoto.setState({ preparing: true }));
+    await act(async () => found([]));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(field).toHaveValue('/check');
+  });
+
+  it('drops a /check whose findings arrive after the reader edited the field', async () => {
+    let found: (findings: CheckFinding[]) => void = () => undefined;
+    const check = vi.fn(() => new Promise<CheckFinding[]>((resolve) => (found = resolve)));
+    const adapter = { place: () => 'app/baseplate', openDesign: () => null, check };
+    useAskAiPrefs.setState({ photosAllowed: true });
+    render(
+      <AskAiPanel variant="docked" mode="baseplate" onClose={() => undefined} adapter={adapter} />
+    );
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: '/check' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(check).toHaveBeenCalledOnce();
+    fireEvent.change(field, { target: { value: 'A newer question' } });
+    act(() => useAskAiPhoto.setState({ photo: { data: '/9j/AAAA', width: 64, height: 48 } }));
+    await act(async () => found([]));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(field).toHaveValue('A newer question');
+    expect(useAskAiPhoto.getState().photo).not.toBeNull();
+  });
+
+  it('clears the reason a photo could not go once a question goes', async () => {
+    useAskAiPhoto.setState({ problem: 'tooLarge' });
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    expect(screen.getByRole('alert')).toHaveTextContent('too large');
+    hanging();
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    fireEvent.change(field, { target: { value: 'Hello?' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    act(() => chatSession().stop());
+  });
+
+  it('keeps an unsent question when the panel closes, and clears it on send', async () => {
+    const first = render(<AskAiPanel variant="overlay" mode="layout" onClose={() => undefined} />);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Your question' }), {
+      target: { value: 'Which bins fit a 3 × 2 gap?' },
+    });
+    first.unmount();
+    render(<AskAiPanel variant="overlay" mode="layout" onClose={() => undefined} />);
+    const field = screen.getByRole('textbox', { name: 'Your question' });
+    expect(field).toHaveValue('Which bins fit a 3 × 2 gap?');
+    expect(sessionStorage.getItem('gridfinity:ask-ai-draft')).toBe('Which bins fit a 3 × 2 gap?');
+
+    fetchMock.mockResolvedValueOnce(
+      sse([
+        ['message', { content: [{ type: 'text', text: 'A 3 × 2 bin.' }] }],
+        [
+          'done',
+          { turn: { question: 'q', page: 'app/layout', locale: 'en', signature: 'a'.repeat(64) } },
+        ],
+      ])
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    expect(field).toHaveValue('');
+    expect(sessionStorage.getItem('gridfinity:ask-ai-draft')).toBeNull();
+    await screen.findByText('A 3 × 2 bin.');
+  });
+
+  describe('the chat size', () => {
+    const size = { used: 90_000, budget: 150_000, bodyLimit: 524_288 };
+    const signature = (question: string) => question.charCodeAt(1).toString(16).repeat(32);
+    const answered = (question: string, text: string): Response =>
+      sse([
+        ['message', { content: [{ type: 'text', text }] }],
+        [
+          'done',
+          {
+            turn: {
+              question,
+              page: 'app/layout',
+              locale: 'en',
+              v: 2,
+              signature: signature(question),
+            },
+            size,
+          },
+        ],
+      ]);
+    async function chatOf(count: number): Promise<void> {
+      for (let i = 0; i < count; i++) {
+        fetchMock.mockResolvedValueOnce(answered(`Q${i}?`, `Answer ${i}.`));
+        await act(() => chatSession().ask(`Q${i}?`, 'app/layout'));
+      }
+    }
+    const condensedReply = (kept: string[]): Response =>
+      new Response(
+        JSON.stringify({
+          summary: { text: 'A 412 x 318 mm drawer.', tokens: 900, signature: 'f'.repeat(64) },
+          turns: kept.map((question) => ({
+            question,
+            page: 'app/layout',
+            locale: 'en',
+            v: 2,
+            signature: `e${signature(question).slice(1)}`,
+            messages: [[{ type: 'text', text: 'Kept.' }]],
+          })),
+          size,
+        }),
+        { headers: { 'content-type': 'application/json' } }
+      );
+
+    it('condenses from the meter, and keeps the condensed messages behind a divider', async () => {
+      render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+      await chatOf(5);
+      fetchMock.mockResolvedValueOnce(condensedReply(['Q1?', 'Q2?', 'Q3?', 'Q4?']));
+      fireEvent.click(screen.getByRole('button', { name: 'Chat 60% full' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Compact now' }));
+      const show = await screen.findByRole('button', { name: 'Show' });
+      expect(bodyOf(5)).toMatchObject({ op: 'compact', door: 'app' });
+      expect(screen.getByText('Earlier messages condensed')).toBeInTheDocument();
+      expect(screen.queryByText('Answer 0.')).not.toBeInTheDocument();
+      // The chat keeps its title, from the first question.
+      expect(screen.getByRole('heading', { name: 'Q0?' })).toBeInTheDocument();
+      fireEvent.click(show);
+      expect(screen.getByText('Answer 0.')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Hide' })).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    it('keeps Allow for this chat through /compact and a switch to each tool', async () => {
+      useAskAiPrefs.getState().allowReadsForChat();
+      // The app gives each tool its own adapter, so a switch changes both.
+      const adapterOf = (mode: AskAiMode) => ({
+        place: () => `app/${mode}`,
+        openDesign: () => null,
+      });
+      const { rerender } = render(
+        <AskAiPanel
+          variant="docked"
+          mode="layout"
+          onClose={() => undefined}
+          adapter={adapterOf('layout')}
+        />
+      );
+      await chatOf(5);
+      fetchMock.mockResolvedValueOnce(condensedReply(['Q1?', 'Q2?', 'Q3?', 'Q4?']));
+      const field = screen.getByRole('textbox', { name: 'Your question' });
+      fireEvent.change(field, { target: { value: '/compact ' } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await screen.findByText('Earlier messages condensed');
+      expect(bodyOf(5)).toMatchObject({ op: 'compact' });
+
+      let sent = 6;
+      for (const [mode, question] of [
+        ['designer', 'Rd?'],
+        ['baseplate', 'Rb?'],
+        ['layout', 'Rl?'],
+      ] as const) {
+        rerender(
+          <AskAiPanel
+            variant="docked"
+            mode={mode}
+            onClose={() => undefined}
+            adapter={adapterOf(mode)}
+          />
+        );
+        const id = `toolu_${mode}`;
+        const read = { type: 'tool_use', id, name: 'read_my_settings', input: {} };
+        fetchMock.mockResolvedValueOnce(
+          sse([
+            ['message', { content: [read] }],
+            ['step', { id, kind: 'yours', state: 'waiting', label: 'Reading your settings' }],
+            ['pending', { calls: [{ id, name: 'read_my_settings', input: {} }], pending: {} }],
+          ])
+        );
+        fetchMock.mockResolvedValueOnce(answered(question, 'Fine.'));
+        await act(() => chatSession().ask(question, `app/${mode}`));
+        sent += 2;
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(sent));
+        expect(bodyOf(sent - 1)).toMatchObject({
+          op: 'resume',
+          results: [{ callId: id, status: 'shared' }],
+        });
+      }
+      expect(useAskAiPrefs.getState().readsChat).toBe(true);
+    });
+
+    it('condenses with /compact and its focus, and says when there is nothing to condense', async () => {
+      render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+      const field = screen.getByRole('textbox', { name: 'Your question' });
+      fireEvent.change(field, { target: { value: '/compact ' } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      expect(screen.getByRole('alert')).toHaveTextContent('There is nothing to condense yet.');
+      await chatOf(5);
+      fetchMock.mockResolvedValueOnce(condensedReply(['Q1?', 'Q2?', 'Q3?', 'Q4?']));
+      fireEvent.change(field, { target: { value: '/compact the drawer size' } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      expect(field).toHaveValue('');
+      await screen.findByText('Earlier messages condensed');
+      expect(bodyOf(5)).toMatchObject({ op: 'compact', focus: 'the drawer size' });
+    });
+
+    it('says when a compaction failed, and gives the typed command back', async () => {
+      render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+      await chatOf(5);
+      const field = screen.getByRole('textbox', { name: 'Your question' });
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 502 }));
+      fireEvent.change(field, { target: { value: '/compact the drawer size' } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      expect(field).toHaveValue('');
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Ask AI could not condense this chat. Make sure that you are online, then try again.'
+      );
+      expect(field).toHaveValue('/compact the drawer size');
+      expect(screen.queryByText('Earlier messages condensed')).not.toBeInTheDocument();
+
+      fireEvent.change(field, { target: { value: '' } });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 502 }));
+      fireEvent.click(screen.getByRole('button', { name: 'Chat 60% full' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Compact now' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Ask AI could not condense this chat. Make sure that you are online, then try again.'
+      );
+      expect(field).toHaveValue('');
+    });
+
+    it('keeps what the reader typed during a compaction that fails', async () => {
+      render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+      await chatOf(5);
+      const field = screen.getByRole('textbox', { name: 'Your question' });
+      let answer: (response: Response) => void = () => undefined;
+      fetchMock.mockImplementationOnce(
+        () => new Promise<Response>((resolve) => (answer = resolve))
+      );
+      fireEvent.change(field, { target: { value: '/compact the drawer size' } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await screen.findByRole('button', { name: 'Stop' });
+      fireEvent.change(field, { target: { value: 'How tall can a bin be?' } });
+      await act(async () => {
+        answer(new Response('{}', { status: 502 }));
+        await Promise.resolve();
+      });
+      expect(await screen.findByRole('alert')).toHaveTextContent('could not condense');
+      expect(field).toHaveValue('How tall can a bin be?');
+    });
+
+    it('says nothing when the reader stops a compaction', async () => {
+      render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+      await chatOf(5);
+      const field = screen.getByRole('textbox', { name: 'Your question' });
+      fetchMock.mockImplementationOnce(
+        (_url, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () =>
+              reject(new DOMException('Aborted', 'AbortError'))
+            );
+          })
+      );
+      fireEvent.change(field, { target: { value: '/compact the drawer size' } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      fireEvent.click(await screen.findByRole('button', { name: 'Stop' }));
+      await waitFor(() => expect(chatSession().busy()).toBe(false));
+      await screen.findByRole('button', { name: 'Send' });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(field).toHaveValue('');
+    });
+
+    it('takes the line of a failed compaction away when the next one starts, and on New chat', async () => {
+      render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+      await chatOf(5);
+      const compactNow = async (): Promise<void> => {
+        fireEvent.click(screen.getByRole('button', { name: 'Chat 60% full' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Compact now' }));
+      };
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 502 }));
+      await compactNow();
+      await screen.findByRole('alert');
+
+      fetchMock.mockImplementationOnce(
+        (_url, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () =>
+              reject(new DOMException('Aborted', 'AbortError'))
+            );
+          })
+      );
+      await compactNow();
+      const stop = await screen.findByRole('button', { name: 'Stop' });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      fireEvent.click(stop);
+      await waitFor(() => expect(chatSession().busy()).toBe(false));
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 502 }));
+      await compactNow();
+      await screen.findByRole('alert');
+      fireEvent.click(screen.getAllByRole('button', { name: 'New chat' })[0]);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('shows the chat, not the starters, when only condensed messages are left', async () => {
+      render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+      await chatOf(5);
+      fetchMock.mockResolvedValueOnce(
+        new Response('{"code":"UNVERIFIED"}', {
+          status: 409,
+          headers: { 'content-type': 'application/json' },
+        })
+      );
+      await act(async () => {
+        await chatSession().compact();
+      });
+      expect(screen.getByText('Earlier messages condensed')).toBeInTheDocument();
+      expect(
+        screen.queryByText('Add a 1 × 1 bin for M3 screws to this layout.')
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Q0?' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'New chat' })).toBeInTheDocument();
+    });
+  });
+
+  it('shows a maker who used the day the count and the time in place of the question field', () => {
+    const backAt = Date.now() + 60 * 60 * 1000;
+    useAskAiStore.setState({ resting: true, rest: { own: true, limit: 15, backAt } });
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    const block = screen.getByRole('status');
+    expect(block).toHaveTextContent('You reached your limit of questions for today.');
+    expect(block).toHaveTextContent('Each maker can ask 15 questions a day.');
+    expect(block).toHaveTextContent(/You can ask again at \d/);
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.getByText('Where is there room for another 2 × 2 bin?')).toBeDisabled();
+  });
+
+  it('takes questions again when the time of the rest is past', () => {
+    useAskAiStore.setState({
+      resting: true,
+      rest: { own: false, limit: null, backAt: Date.now() - 1000 },
+    });
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    expect(screen.getByRole('textbox', { name: 'Your question' })).toBeInTheDocument();
+    expect(screen.queryByText(/reached its limit/)).toBeNull();
+  });
+
+  // The session stays resting until a reload, so this test runs last.
+  it('says that Ask AI rests, where to look now and who pays, and takes no question', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{"code":"RESTING"}', { status: 429 }));
+    render(<AskAiPanel variant="overlay" mode="layout" onClose={() => undefined} />);
+    fireEvent.click(screen.getByText('Where is there room for another 2 × 2 bin?'));
+    const block = await screen.findByRole('status');
+    expect(block).toHaveTextContent('Ask AI reached its limit for today.');
+    expect(within(block).getByRole('link', { name: 'Search the docs' })).toBeInTheDocument();
+    expect(within(block).getByRole('link', { name: 'Support on Ko-fi' })).toBeInTheDocument();
+    // The answer says it too, with no Retry: a new try gets the same refusal.
+    expect(screen.getAllByText('Ask AI reached its limit for today.')).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+  });
+
+  it('keeps an answer whose events all arrive in one task', async () => {
+    render(<AskAiPanel variant="docked" mode="layout" onClose={() => undefined} />);
+    const words: [string, unknown][] = Array.from({ length: 80 }, () => [
+      'text',
+      { text: 'word ' },
+    ]);
+    fetchMock.mockResolvedValueOnce(
+      sse([
+        ...words,
+        ['message', { content: [{ type: 'text', text: 'word '.repeat(80) }] }],
+        ['done', {}],
+      ])
+    );
+    const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const previous = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
+    // act() renders the whole stream at once, and the browser renders once for each event.
+    actEnvironment.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      await chatSession().ask('Q?', 'app/layout');
+    } finally {
+      actEnvironment.IS_REACT_ACT_ENVIRONMENT = previous;
+    }
+    expect(chatSnapshot().exchanges.at(-1)?.status).toBe('done');
+  });
+});

@@ -1,0 +1,376 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { askCommand } from '@/agent/contract/commands';
+import type { AskCommand } from '@/agent/contract/commands';
+import { feedbackDetail, type FeedbackDetail } from '@/agent/contract/feedback';
+import { answerText, appliedChanges, changeCalls, changedLayout, sharedData } from './history';
+import type { Conversation, StoredTurn } from './history';
+import { restOf } from './rest';
+import type {
+  BrowserCall,
+  CallResult,
+  AskPhoto,
+  Door,
+  Exchange,
+  NoticeCode,
+  PreparedCall,
+  ReaderRequest,
+  RequestAnswer,
+  SessionHost,
+  SessionState,
+  Step,
+} from './sessionTypes';
+
+/** Every op names the door, so the door's own switch covers feedback too. */
+export function poster(
+  endpoint: string,
+  door: Door | undefined
+): (body: Record<string, unknown>, signal?: AbortSignal) => Promise<Response> {
+  const named = door === 'app' ? { door: 'app' } : {};
+  return (body, signal) =>
+    fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, ...named }),
+      signal,
+    });
+}
+
+export const statusOf = (exchange: Exchange): Exchange['status'] => exchange.status;
+
+export function isLive(exchange: Exchange): boolean {
+  return exchange.status === 'waiting' || exchange.status === 'streaming';
+}
+
+/**
+ * Live, or the browser still prepares a card, such as a read that searches for
+ * minutes, or runs the reader's answer to one, such as an Apply that waits for
+ * its build. Stop ends each.
+ */
+export const isWorking = (exchange: Exchange): boolean =>
+  isLive(exchange) ||
+  exchange.request?.state === 'sending' ||
+  exchange.request?.state === 'loading';
+
+export const STREAM_NOTICES: ReadonlySet<string> = new Set([
+  'refusal',
+  'truncated',
+  'unfinished',
+  'resting',
+  'tooLong',
+]);
+
+export function noteRest(state: Pick<SessionState, 'resting' | 'rest'>, body: unknown): void {
+  const rest = restOf(body);
+  if (rest === null) return;
+  state.resting = true;
+  state.rest = rest;
+}
+
+export function errorNotice(status: number, code: unknown): NoticeCode {
+  if (code === 'RESTING') return 'resting';
+  if (code === 'DAILY_LIMIT') return 'dailyLimit';
+  if (status === 429) return 'rateLimited';
+  if (status === 413) return 'tooLong';
+  if (code === 'busy') return 'busy';
+  return 'failed';
+}
+
+/**
+ * Stop ends a request that the browser still prepares, as it ends a stream. It
+ * gives the last one, whose envelope the next question carries for the server
+ * to close.
+ */
+export function dropLoading(exchanges: readonly Exchange[]): PassedRequest | null {
+  let held: PassedRequest | null = null;
+  for (const target of exchanges) {
+    if (target.request?.state !== 'loading') continue;
+    held = { target, request: target.request };
+    dropRequest(target);
+  }
+  return held;
+}
+
+export function dropRequest(target: Exchange): void {
+  target.status = 'stopped';
+  target.request = null;
+  target.steps = target.steps.map((step) =>
+    step.state === 'waiting' ? { ...step, state: 'error' } : step
+  );
+}
+
+/**
+ * Ends each request that waits for the reader, for a new question. It gives
+ * the last one, whose envelope the question carries for the server to close.
+ */
+export function passRequests(exchanges: readonly Exchange[]): PassedRequest | null {
+  let passed: PassedRequest | null = null;
+  for (const earlier of exchanges) {
+    if (earlier.status !== 'asking') continue;
+    if (earlier.request) passed = { target: earlier, request: earlier.request };
+    dropRequest(earlier);
+  }
+  return passed;
+}
+
+export async function failed(
+  state: Pick<SessionState, 'resting' | 'rest'>,
+  target: Exchange,
+  response: Response,
+  expired: boolean
+): Promise<void> {
+  const body = (await response.json().catch(() => null)) as { code?: unknown } | null;
+  noteRest(state, body);
+  target.status = 'error';
+  target.notice =
+    expired && response.status === 410 ? 'expired' : errorNotice(response.status, body?.code);
+}
+
+/** A photo as the server takes it, in an ask and in each resume of its turn. */
+export const photoField = (photo: AskPhoto | undefined) =>
+  photo === undefined ? {} : { photo: { mediaType: 'image/jpeg', data: photo.data } };
+
+export function isCall(value: unknown): value is BrowserCall {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { id?: unknown }).id === 'string' &&
+    typeof (value as { name?: unknown }).name === 'string'
+  );
+}
+
+export const unavailableCall = (call: BrowserCall): PreparedCall => ({
+  id: call.id,
+  title: '',
+  preview: null,
+  data: null,
+  unavailable: true,
+});
+
+/** The turn that a done event signed. The server's compact copy, when it sends one, is what it signed. */
+export function signedTurn(
+  turn: Record<string, unknown>,
+  signature: string,
+  streamed: readonly unknown[]
+): StoredTurn {
+  return {
+    question: String(turn.question),
+    page: String(turn.page),
+    locale: String(turn.locale),
+    signature,
+    messages: Array.isArray(turn.messages) ? (turn.messages as unknown[]) : [...streamed],
+    ...(Array.isArray(turn.results) ? { results: turn.results as unknown[] } : {}),
+    ...(typeof turn.v === 'number' ? { v: turn.v } : {}),
+    ...(turn.compact === true ? { compact: true as const } : {}),
+    ...(typeof turn.tokens === 'number' ? { tokens: turn.tokens } : {}),
+  };
+}
+
+/**
+ * A signed turn with what this page keeps beside it. The turn goes back
+ * whole, as the server signed it, so a field that a newer server adds
+ * survives a page that an older deploy loaded.
+ */
+export function keptTurn(
+  target: Exchange,
+  turn: Record<string, unknown>,
+  signature: string,
+  streamed: readonly unknown[]
+): StoredTurn {
+  return {
+    ...turn,
+    ...signedTurn(turn, signature, streamed),
+    ...(target.personal ? { personal: true as const } : {}),
+    ...(target.traceId ? { traceId: target.traceId } : {}),
+    ...(Object.keys(target.plans).length > 0 ? { plans: { ...target.plans } } : {}),
+  };
+}
+
+/** A request that the reader passed with a new question, which carries its envelope. */
+export interface PassedRequest {
+  readonly target: Exchange;
+  readonly request: ReaderRequest;
+}
+
+export const sendable = (turns: readonly StoredTurn[]): unknown[] =>
+  turns.map(({ traceId: _local, plans: _drawn, personal: _private, ...turn }) => turn);
+
+export function exchange(
+  id: number,
+  question: string,
+  page: string,
+  command?: AskCommand,
+  photo?: AskPhoto
+): Exchange {
+  return {
+    id,
+    question,
+    page,
+    ...(command === undefined ? {} : { command }),
+    ...(photo === undefined ? {} : { photo }),
+    text: '',
+    thinking: '',
+    steps: [],
+    plans: {},
+    status: 'waiting',
+    request: null,
+    personal: false,
+    notice: null,
+    applied: false,
+    traceId: null,
+    feedback: null,
+    stored: false,
+  };
+}
+
+/**
+ * What a feedback call sends: a new vote, or the reason and the note of the
+ * thumbs down that the answer holds. A reason alone is never a vote. Null: nothing.
+ */
+/** Whether the server took a request. */
+export const arrived = (request: Promise<Response>): Promise<boolean> =>
+  request.then(
+    (response) => response.ok,
+    () => false
+  );
+
+export function feedbackToSend(
+  target: Exchange,
+  value: 1 | -1,
+  detail?: FeedbackDetail
+): { readonly traceId: string; readonly why?: FeedbackDetail } | null {
+  const { traceId } = target;
+  if (!traceId) return null;
+  if (!detail) return target.feedback === value ? null : { traceId };
+  const why = feedbackDetail(detail);
+  return why && value === -1 && target.feedback === -1 ? { traceId, why } : null;
+}
+
+export function settleSteps(current: Exchange): void {
+  current.steps = current.steps.map((step) =>
+    step.state === 'running' ? { ...step, state: 'error' } : step
+  );
+}
+
+// A stored command that no longer parses asks again as a plain question.
+function storedCommand(value: unknown): AskCommand | undefined {
+  const parsed = askCommand.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
+/** What a stored chat shows after a reload: the condensed exchanges, then the kept turns. */
+export function restoredExchanges(
+  chat: Conversation,
+  nextId: () => number
+): { earlier: Exchange[]; exchanges: Exchange[] } {
+  // Shared data stays in the model's context for the rest of the chat.
+  let shared = chat.summary?.shared === true;
+  const earlier = (chat.earlier ?? []).map((turn) => ({
+    ...exchange(nextId(), turn.question, turn.page ?? ''),
+    text: turn.text,
+    plans: { ...turn.plans },
+    personal: turn.personal === true,
+    status: 'done' as const,
+  }));
+  const exchanges = chat.turns.map((turn) => ({
+    ...exchange(nextId(), turn.question, turn.page, storedCommand(turn.command)),
+    ...(turn.photo === undefined ? {} : { photoGone: true as const }),
+    text: answerText(turn),
+    steps: changeCalls(turn).map(({ id, summary, decided }) => ({
+      id,
+      kind: 'change' as const,
+      state: 'done' as const,
+      label: summary,
+      ...(decided === undefined ? {} : { decided }),
+    })),
+    plans: { ...turn.plans },
+    personal: (shared ||= sharedData(turn)),
+    applied: appliedChanges(turn),
+    traceId: turn.traceId ?? null,
+    status: 'done' as const,
+    stored: true,
+  }));
+  return { earlier, exchanges };
+}
+
+/** What the browser sends for one call. A call that it could not run goes as unavailable either way. */
+export async function resultOf(
+  call: PreparedCall,
+  answer: RequestAnswer,
+  apply: SessionHost['apply'],
+  signal: AbortSignal
+): Promise<CallResult> {
+  if (call.settled !== undefined) return { callId: call.id, status: 'shared', data: call.settled };
+  if (call.unavailable) return { callId: call.id, status: 'unavailable' };
+  const change = call.kind === 'change';
+  const answered = change ? answer.changes : answer.reads;
+  if (answered !== true && !(change && answered === 'alternative')) {
+    return { callId: call.id, status: 'declined' };
+  }
+  if (!change) return { callId: call.id, status: 'shared', data: call.data };
+  if (apply === undefined) return { callId: call.id, status: 'unavailable' };
+  const run = answered === 'alternative' ? { ...call, alternative: true as const } : call;
+  try {
+    return { callId: call.id, status: 'shared', data: await apply(run, signal) };
+  } catch {
+    return { callId: call.id, status: 'unavailable' };
+  }
+}
+
+export function markAnswered(
+  target: Exchange,
+  calls: readonly PreparedCall[],
+  results: readonly CallResult[],
+  declinedLabel: (call: PreparedCall) => string
+): void {
+  const asked = new Map(calls.map((call) => [call.id, call]));
+  target.steps = answeredSteps(target.steps, asked, results, declinedLabel);
+  if (results.some((result) => result.status === 'shared')) target.personal = true;
+  const appliedNow = results.some(
+    (result) =>
+      asked.get(result.callId)?.kind === 'change' &&
+      result.status === 'shared' &&
+      changedLayout(result.data)
+  );
+  if (appliedNow) target.applied = true;
+}
+
+/** The steps of a request once the browser answered it: each call done, a declined one with the host's label. */
+export function answeredSteps(
+  steps: readonly Step[],
+  asked: ReadonlyMap<string, PreparedCall>,
+  results: readonly CallResult[],
+  declinedLabel: (call: PreparedCall) => string
+): Step[] {
+  const declined = new Set(
+    results.filter((result) => result.status === 'declined').map((result) => result.callId)
+  );
+  return steps.map((step) => {
+    const call = asked.get(step.id);
+    if (call === undefined) return step;
+    if (!declined.has(step.id)) return { ...step, state: 'done' };
+    // The host's label replaces the server's, key and values with it.
+    const { key: _key, vars: _vars, ...rest } = step;
+    return { ...rest, state: 'done', label: declinedLabel(call) };
+  });
+}
+
+const NETWORK_FAILURE_MESSAGES = [
+  'Load failed',
+  'Failed to fetch',
+  'NetworkError when attempting to fetch resource',
+];
+
+export function isNetworkFailure(caught: unknown): boolean {
+  return (
+    caught instanceof TypeError &&
+    NETWORK_FAILURE_MESSAGES.some((message) => caught.message.startsWith(message))
+  );
+}
+
+/** Ends a turn that failed for no cause that the reader gave, such as a broken stream. */
+export function markBroken(target: Exchange, caught: unknown, lost?: (error: Error) => void): void {
+  target.status = 'error';
+  target.notice = errorNotice(0, null);
+  if (isNetworkFailure(caught)) return;
+  lost?.(caught instanceof Error ? caught : new Error(String(caught)));
+}

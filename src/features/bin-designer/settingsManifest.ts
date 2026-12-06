@@ -1,0 +1,99 @@
+/**
+ * The one table mapping designer controls to their panel group.
+ *
+ * Both views read it: a help deep link opens the owning group (the rail's page,
+ * the scroll view's collapsed group) before the dispatcher scrolls to the
+ * control, and search names the group of each result. controlIds are the
+ * `data-help-target` markers set by PanelSection and individual sections; a
+ * control that moves to another group must move here too.
+ */
+
+import type { PanelGroup } from '@/features/bin-designer/components/ParameterPanel/groupModified';
+import { jumpToHelpTarget } from '@/shared/help/helpJumpDispatcher';
+
+export interface DesignerSettingEntry {
+  readonly controlId: string;
+  readonly group: PanelGroup;
+}
+
+export const DESIGNER_SETTINGS: readonly DesignerSettingEntry[] = [
+  { controlId: 'bd-dimensions', group: 'shape' },
+  { controlId: 'bd-overhang', group: 'shape' },
+  { controlId: 'bd-shape', group: 'shape' },
+  { controlId: 'bd-slant', group: 'shape' },
+  { controlId: 'bd-walls', group: 'shape' },
+  { controlId: 'bd-wall-cutouts', group: 'shape' },
+  { controlId: 'bd-handles', group: 'shape' },
+  { controlId: 'bd-pull-tab', group: 'shape' },
+  { controlId: 'bd-print-fit', group: 'shape' },
+  { controlId: 'bd-top-rim', group: 'top' },
+  { controlId: 'bd-lid', group: 'top' },
+  { controlId: 'bd-lid-grip', group: 'top' },
+  { controlId: 'bd-interior', group: 'interior' },
+  { controlId: 'bd-label-tabs', group: 'interior' },
+  { controlId: 'bd-label-slots', group: 'interior' },
+  { controlId: 'bd-interior-fillet', group: 'interior' },
+  { controlId: 'bd-scoop', group: 'interior' },
+  { controlId: 'bd-knife-rest', group: 'interior' },
+  { controlId: 'bd-slide-tray', group: 'interior' },
+  { controlId: 'bd-base', group: 'base' },
+  { controlId: 'bd-floor-pattern', group: 'base' },
+  { controlId: 'bd-wall-text', group: 'text' },
+  { controlId: 'bd-lid-text', group: 'text' },
+  { controlId: 'bd-floor-text', group: 'text' },
+  { controlId: 'bd-type', group: 'text' },
+  { controlId: 'bd-wall-style', group: 'appearance' },
+  { controlId: 'bd-colors', group: 'appearance' },
+];
+
+/**
+ * Retired controlIds that a saved link or an older help entry can still name,
+ * mapped to the control that took their place.
+ */
+const RETIRED_CONTROLS: Readonly<Record<string, string>> = {
+  'bd-physical-units': 'bd-dimensions',
+};
+
+export function currentControlId(controlId: string): string {
+  return RETIRED_CONTROLS[controlId] ?? controlId;
+}
+
+/** The help surfaces the panel listens on, plus the umbrella surface. */
+export const DESIGNER_HELP_SURFACES = [
+  'binDesigner',
+  'binDesigner:shape',
+  'binDesigner:interior',
+  'binDesigner:base',
+  'binDesigner:lid',
+  'binDesigner:text',
+  'binDesigner:appearance',
+  // Saved links still name the group's old surface.
+  'binDesigner:finishing',
+] as const;
+
+export function groupForControl(controlId: string): PanelGroup | undefined {
+  const current = currentControlId(controlId);
+  return DESIGNER_SETTINGS.find((entry) => entry.controlId === current)?.group;
+}
+
+/**
+ * A jump to a retired controlId waits for a marker that no longer renders, so
+ * the panel re-sends it to the control that replaced it. Returns whether it did.
+ */
+export function redirectRetiredJump(controlId: string): boolean {
+  const current = currentControlId(controlId);
+  if (current === controlId) return false;
+  jumpToDesignerControl(current);
+  return true;
+}
+
+/**
+ * Jump the panel to a designer control: opens its group (the panel listens for
+ * the dispatched event), opens enclosing disclosures, then scrolls and pulses
+ * the marker. A `target` inside it is then scrolled to and pulsed as well.
+ */
+export function jumpToDesignerControl(controlId: string, target?: string): void {
+  void jumpToHelpTarget({ surface: 'binDesigner', controlId }).then((landed) => {
+    if (landed && target) void jumpToHelpTarget({ surface: 'binDesigner', controlId: target });
+  });
+}

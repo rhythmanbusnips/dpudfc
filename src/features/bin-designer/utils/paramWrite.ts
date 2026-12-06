@@ -1,0 +1,79 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import type { BinParams, BinStyle } from '@/features/bin-designer/types';
+import { resolveConstraints } from '@/shared/constraints';
+import { heldCutoutFillMm, reanchorCutoutFill } from '@/shared/utils/cutoutFill';
+import { withSyncedLidHeight } from '@/shared/utils/lidHeightUnits';
+import { withResolvedCutoutDepths } from '@/shared/utils/cutoutDepth';
+import { withSyncedWallDraft } from '@/shared/utils/wallDraft';
+import {
+  MASK_CELLS_PER_UNIT,
+  type CellMask,
+  isAllFilled,
+  resizeMask,
+  validateMask,
+} from '@/shared/utils/cellMask';
+import { normalizeSlant } from '@/shared/utils/slantPlan';
+
+/**
+ * Resize a cellMask to match new `width × depth` (in grid units). If the
+ * resized mask turns out to be structurally invalid (very rare — the caller
+ * changed dimensions in a way that disconnects the shape) or if it now
+ * covers the full footprint, return `undefined` so the generator drops back
+ * to the rectangle fast-path.
+ */
+export function reshapeOrClearMask(
+  mask: CellMask,
+  widthUnits: number,
+  depthUnits: number
+): CellMask | undefined {
+  const cols = Math.round(widthUnits * MASK_CELLS_PER_UNIT);
+  const rows = Math.round(depthUnits * MASK_CELLS_PER_UNIT);
+  if (mask.cols === cols && mask.rows === rows) return mask;
+  const resized = resizeMask(mask, cols, rows);
+  if (isAllFilled(resized)) return undefined;
+  if (validateMask(resized) !== null) return undefined;
+  return resized;
+}
+
+/** What every store write derives from the params, in the store's order. */
+export function withStoreSyncs(params: BinParams): BinParams {
+  return withResolvedCutoutDepths(withSyncedWallDraft(normalizeSlant(withSyncedLidHeight(params))));
+}
+
+/**
+ * The params that `setParams(partial)` writes: the partial merged in, a custom
+ * shape kept aligned to the footprint, and an anchored cutout fill held at its
+ * height. A proposal that shows these params, with `withStoreSyncs`, is the
+ * design that Apply stores.
+ */
+export function paramsAfterSet(params: BinParams, partial: Partial<BinParams>): BinParams {
+  const heldFill = heldCutoutFillMm(params);
+  const merged: BinParams = { ...params, ...partial };
+  const next: BinParams = merged.cellMask
+    ? { ...merged, cellMask: reshapeOrClearMask(merged.cellMask, merged.width, merged.depth) }
+    : merged;
+  const topOffset = reanchorCutoutFill(next, heldFill);
+  return topOffset === undefined
+    ? next
+    : { ...next, cutoutConfig: { ...next.cutoutConfig, topOffset } };
+}
+
+// A Map, so a crafted style such as `constructor` finds no inherited feature.
+const STYLE_FEATURE: ReadonlyMap<string, 'style.slotted' | 'style.solid'> = new Map([
+  ['slotted', 'style.slotted'],
+  ['solid', 'style.solid'],
+]);
+
+/**
+ * The design after a switch of interior style, as the style picker makes it:
+ * the constraint engine sets `base.solid` with the solid style and turns off
+ * the features that the new style rules out.
+ */
+export function paramsWithStyle(params: BinParams, style: BinStyle): BinParams {
+  if (style === params.style) return params;
+  const enable = STYLE_FEATURE.get(style);
+  if (enable) return resolveConstraints(params, { feature: enable, enabled: true }).params;
+  const disable = STYLE_FEATURE.get(params.style);
+  if (disable) return resolveConstraints(params, { feature: disable, enabled: false }).params;
+  return { ...params, style };
+}

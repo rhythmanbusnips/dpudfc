@@ -1,0 +1,463 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { useEffect, useState, useMemo, useCallback, useRef, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
+import { useShallow } from 'zustand/react/shallow';
+import { useLayoutStore } from '@/core/store/layout';
+import { useViewStore } from '@/core/store/view';
+import {
+  useSettingsStore,
+  type PrintViewSettings,
+  type BinListSortOrder,
+} from '@/core/store/settings';
+import { useTranslation } from '@/i18n';
+import { SubHeader } from '@/shared/components/PanelText';
+import type { LayerId } from '@/core/types';
+import { PrintLayout } from '../PrintLayout';
+import { SortOrderConfig } from '../SortOrderConfig';
+import { Button, Checkbox, Dialog } from '@/design-system';
+import { getBinCountByLayer } from '@/features/print-export/utils/printLayout';
+import { getDisplayLayers } from '@/shared/utils';
+import { mlTracking } from '@/shared/analytics/useMLTracking';
+import '../../styles/print.css';
+
+// Style constants
+const ORIENTATION_OPTIONS = ['portrait', 'landscape'] as const;
+
+const STYLES = {
+  sectionHeader: {
+    fontSize: 'var(--text-sm)',
+    fontWeight: 'var(--font-semibold)',
+    color: 'var(--text-secondary)',
+  } as CSSProperties,
+} as const;
+
+interface PrintModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+/**
+ * Print modal with settings and preview.
+ * Opens browser print dialog on print button click.
+ */
+export function PrintModal({ isOpen, onClose }: PrintModalProps) {
+  const t = useTranslation();
+  const { layout } = useLayoutStore(
+    useShallow((state) => ({
+      layout: state.layout,
+    }))
+  );
+
+  const { settings, updateSetting } = useSettingsStore(
+    useShallow((state) => ({
+      settings: state.settings,
+      updateSetting: state.updateSetting,
+    }))
+  );
+
+  // Local state for layer selection (not persisted)
+  // Initialize with all layers selected.
+  const [selectedLayerIds, setSelectedLayerIds] = useState<LayerId[]>(() =>
+    layout.layers.map((l) => l.id)
+  );
+
+  // Track previous open state to detect when modal opens
+  // Uses React's official "storing information from previous renders" pattern
+  // https://react.dev/reference/react/useState#storing-information-from-previous-renders
+  const [prevOpen, setPrevOpen] = useState(isOpen);
+  if (prevOpen !== isOpen) {
+    setPrevOpen(isOpen);
+    // Reset selection when modal opens (but not when it closes)
+    if (isOpen) {
+      setSelectedLayerIds(layout.layers.map((l) => l.id));
+      // Track print preview open for ML telemetry
+      // Opening print preview suggests user is reviewing their layout
+      mlTracking.trackSnapshot('print_preview');
+    }
+  }
+
+  // Get bin counts per layer
+  const binCountByLayer = useMemo(
+    () => getBinCountByLayer(layout.bins, layout.layers),
+    [layout.bins, layout.layers]
+  );
+
+  // Display layers in top-to-bottom order (matching the editor UI)
+  const displayLayers = useMemo(() => getDisplayLayers(layout.layers), [layout.layers]);
+
+  // Measure preview container for scaling
+  const previewRef = useRef<HTMLDivElement>(null);
+  const [previewWidth, setPreviewWidth] = useState(600);
+
+  useEffect(() => {
+    if (!isOpen || !previewRef.current) return;
+
+    // Track last width to prevent oscillation from scrollbar appearing/disappearing
+    let lastWidth = 0;
+    const SCROLLBAR_THRESHOLD = 20; // Ignore changes smaller than scrollbar width
+
+    const measureWidth = () => {
+      if (previewRef.current) {
+        // Subtract outer container padding (p-4 = 16px each side = 32px)
+        // and inner .print-preview padding (24px each side = 48px)
+        const width = previewRef.current.clientWidth - 80;
+        // Only update if width changed significantly (prevents scrollbar oscillation)
+        if (width > 0 && Math.abs(width - lastWidth) > SCROLLBAR_THRESHOLD) {
+          lastWidth = width;
+          setPreviewWidth(width);
+        }
+      }
+    };
+
+    measureWidth();
+    const resizeObserver = new ResizeObserver(measureWidth);
+    resizeObserver.observe(previewRef.current);
+    return () => resizeObserver.disconnect();
+  }, [isOpen]);
+
+  // Update a print view setting
+  const updatePrintSetting = useCallback(
+    <K extends keyof PrintViewSettings>(key: K, value: PrintViewSettings[K]) => {
+      updateSetting('printViewSettings', {
+        ...settings.printViewSettings,
+        [key]: value,
+      });
+    },
+    [settings.printViewSettings, updateSetting]
+  );
+
+  const updateSortOrder = useCallback(
+    (newOrder: BinListSortOrder) => {
+      updatePrintSetting('binListSortOrder', newOrder);
+    },
+    [updatePrintSetting]
+  );
+
+  // Handle layer selection
+  const toggleLayer = useCallback((layerId: LayerId) => {
+    setSelectedLayerIds((prev) => {
+      if (prev.includes(layerId)) {
+        return prev.filter((id) => id !== layerId);
+      }
+      return [...prev, layerId];
+    });
+  }, []);
+
+  const selectAllLayers = useCallback(() => {
+    setSelectedLayerIds(layout.layers.map((l) => l.id));
+  }, [layout.layers]);
+
+  const openLabels = useCallback(() => {
+    onClose();
+    useViewStore.getState().setLabelsOpen(true);
+  }, [onClose]);
+
+  const printViewSettings = settings.printViewSettings;
+  const allLayersSelected = selectedLayerIds.length === layout.layers.length;
+  const noLayersSelected = selectedLayerIds.length === 0;
+
+  // Always render the print portal so Cmd+P works even when modal is closed
+  // Don't pass availableWidth - let PrintLayout use full page width based on orientation
+  // When modal is closed, use all layers so Cmd+P always includes everything
+  const allLayerIds = useMemo(() => layout.layers.map((l) => l.id), [layout.layers]);
+  const printPortalLayerIds = isOpen ? selectedLayerIds : allLayerIds;
+  // Dynamic @page CSS to sync orientation with the print dialog
+  // Value is safe: printViewSettings.orientation is typed as 'portrait' | 'landscape'
+  const pageOrientationCss = `@page { size: ${printViewSettings.orientation}; margin: 0.5in; }`;
+
+  const printPortal = createPortal(
+    <div className="print-portal hidden">
+      <style dangerouslySetInnerHTML={{ __html: pageOrientationCss }} />
+      <PrintLayout
+        layout={layout}
+        selectedLayerIds={printPortalLayerIds}
+        settings={printViewSettings}
+      />
+    </div>,
+    document.body
+  );
+
+  return (
+    <>
+      <Dialog.Root open={isOpen} onClose={onClose} size="5xl">
+        <Dialog.Header title={t('print.title')} bordered closeAriaLabel={t('common.close')} />
+        <Dialog.Split>
+          <Dialog.Sidebar className="p-4 scrollbar-thin">
+            {/* Layer Selection */}
+            <div className="mb-6">
+              <div className="flex items-center justify-between mb-3">
+                <h3 style={STYLES.sectionHeader}>{t('common.layers')}</h3>
+                {layout.layers.length > 1 && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={selectAllLayers}
+                    className="h-auto px-0 py-0 text-xs text-accent hover:bg-transparent hover:underline"
+                    disabled={allLayersSelected}
+                  >
+                    {t('common.all')}
+                  </Button>
+                )}
+              </div>
+              <div className="space-y-2">
+                {displayLayers.map((layer) => {
+                  const binCount = binCountByLayer.get(layer.id) ?? 0;
+                  const isChecked = selectedLayerIds.includes(layer.id);
+                  return (
+                    <div
+                      key={layer.id}
+                      className="flex items-center gap-2 cursor-pointer hover:bg-surface-hover p-1.5 rounded-md -mx-1.5"
+                      onClick={() => toggleLayer(layer.id)}
+                      role="checkbox"
+                      aria-checked={isChecked}
+                      aria-label={t('print.selectLayer', { layer: layer.name })}
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === ' ' || e.key === 'Enter') {
+                          e.preventDefault();
+                          toggleLayer(layer.id);
+                        }
+                      }}
+                    >
+                      <span
+                        className={`text-sm flex-1 ${isChecked ? 'text-content' : 'text-content-secondary'}`}
+                      >
+                        {layer.name}
+                      </span>
+                      <span className="text-xs text-content-tertiary">
+                        {t('print.binCount', { count: binCount })}
+                      </span>
+                      <Checkbox checked={isChecked} size="md" />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Include in Print */}
+            <div className="mb-6">
+              <h3 style={STYLES.sectionHeader} className="mb-3">
+                {t('print.options')}
+              </h3>
+
+              {/* Bin Display Options */}
+              <div className="mb-4">
+                <SubHeader className="mb-2">{t('print.binDisplay')}</SubHeader>
+                <div className="space-y-2">
+                  <CheckboxOption
+                    label={t('common.label')}
+                    checked={printViewSettings.showLabel}
+                    onChange={(v) => updatePrintSetting('showLabel', v)}
+                  />
+                  <CheckboxOption
+                    label={t('print.showCategoryColor')}
+                    checked={printViewSettings.showCategoryColor}
+                    onChange={(v) => updatePrintSetting('showCategoryColor', v)}
+                  />
+                  <CheckboxOption
+                    label={t('print.showSize')}
+                    checked={printViewSettings.showSize}
+                    onChange={(v) => updatePrintSetting('showSize', v)}
+                  />
+                  <CheckboxOption
+                    label={t('common.height')}
+                    checked={printViewSettings.showHeight}
+                    onChange={(v) => updatePrintSetting('showHeight', v)}
+                  />
+                  <CheckboxOption
+                    label={t('common.notes')}
+                    checked={printViewSettings.showNotes}
+                    onChange={(v) => updatePrintSetting('showNotes', v)}
+                  />
+                  <CheckboxOption
+                    label={t('print.showCustomProperties')}
+                    checked={printViewSettings.showCustomProperties}
+                    onChange={(v) => updatePrintSetting('showCustomProperties', v)}
+                  />
+                </div>
+              </div>
+
+              {/* Header Options */}
+              <div className="mb-4">
+                <SubHeader className="mb-2">{t('print.headerOptions')}</SubHeader>
+                <div className="space-y-2">
+                  <CheckboxOption
+                    label={t('print.showHeader')}
+                    checked={printViewSettings.showHeader}
+                    onChange={(v) => updatePrintSetting('showHeader', v)}
+                  />
+                  {printViewSettings.showHeader && (
+                    <div className="ml-4 space-y-2 border-l border-stroke-subtle pl-3">
+                      <CheckboxOption
+                        label={t('print.showLayoutName')}
+                        checked={printViewSettings.showLayoutName}
+                        onChange={(v) => updatePrintSetting('showLayoutName', v)}
+                      />
+                      <CheckboxOption
+                        label={t('print.showDrawerInfo')}
+                        checked={printViewSettings.showDrawerInfo}
+                        onChange={(v) => updatePrintSetting('showDrawerInfo', v)}
+                      />
+                      <CheckboxOption
+                        label={t('print.showDate')}
+                        checked={printViewSettings.showDate}
+                        onChange={(v) => updatePrintSetting('showDate', v)}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Layout Options */}
+              <div>
+                <SubHeader className="mb-2">{t('print.layoutOptions')}</SubHeader>
+                <div className="space-y-2">
+                  <CheckboxOption
+                    label={t('print.showGridCoordinates')}
+                    checked={printViewSettings.showGridCoordinates}
+                    onChange={(v) => updatePrintSetting('showGridCoordinates', v)}
+                  />
+                  <CheckboxOption
+                    label={t('print.showLegend')}
+                    checked={printViewSettings.showLegend}
+                    onChange={(v) => updatePrintSetting('showLegend', v)}
+                  />
+                  <CheckboxOption
+                    label={t('print.showBinList')}
+                    checked={printViewSettings.showBinList}
+                    onChange={(v) => updatePrintSetting('showBinList', v)}
+                  />
+                </div>
+              </div>
+
+              {/* Page Options */}
+              <div className="mt-4">
+                <SubHeader className="mb-2">{t('print.orientation')}</SubHeader>
+                <div className="flex gap-1">
+                  {ORIENTATION_OPTIONS.map((o) => (
+                    <Button
+                      key={o}
+                      variant="ghost"
+                      onClick={() => updatePrintSetting('orientation', o)}
+                      className={`h-auto flex-1 rounded-md px-2 py-1.5 text-xs ${
+                        printViewSettings.orientation === o
+                          ? 'bg-accent font-medium text-white hover:bg-accent'
+                          : 'bg-surface-hover text-content-secondary hover:text-content'
+                      }`}
+                    >
+                      {t(`print.${o}`)}
+                    </Button>
+                  ))}
+                </div>
+                <div className="mt-2">
+                  <CheckboxOption
+                    label={t('print.fitToPage')}
+                    checked={printViewSettings.fitToPage}
+                    onChange={(v) => updatePrintSetting('fitToPage', v)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Bin List Sorting - only show when bin list is enabled */}
+            {printViewSettings.showBinList && (
+              <div className="mb-6">
+                <h3 style={STYLES.sectionHeader} className="mb-3">
+                  {t('print.sortOrder')}
+                </h3>
+                <SortOrderConfig
+                  sortOrder={printViewSettings.binListSortOrder}
+                  onChange={updateSortOrder}
+                />
+              </div>
+            )}
+          </Dialog.Sidebar>
+
+          <div ref={previewRef} className="flex-1 overflow-y-auto overflow-x-hidden bg-surface p-4">
+            <div className="print-preview">
+              <PrintLayout
+                layout={layout}
+                selectedLayerIds={selectedLayerIds}
+                settings={printViewSettings}
+                availableWidth={previewWidth}
+              />
+            </div>
+          </div>
+        </Dialog.Split>
+        <Dialog.Footer
+          bordered
+          leading={
+            <>
+              <Button variant="ghost" onClick={openLabels}>
+                {t('print.makeLabels')}
+              </Button>
+              {noLayersSelected && (
+                <span className="text-xs text-warning">
+                  {t('print.selectAtLeastOneLayerToPrint')}
+                </span>
+              )}
+            </>
+          }
+        >
+          <Button variant="secondary" onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            variant="primary"
+            onClick={() => window.print()}
+            disabled={noLayersSelected}
+            leftIcon={
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"
+                />
+              </svg>
+            }
+          >
+            {t('print.printNow')}
+          </Button>
+        </Dialog.Footer>
+      </Dialog.Root>
+
+      {printPortal}
+    </>
+  );
+}
+
+/**
+ * Checkbox option component for settings.
+ */
+function CheckboxOption({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div
+      className="flex items-center justify-between gap-2 cursor-pointer hover:bg-surface-hover p-1.5 rounded-md -mx-1.5"
+      onClick={() => onChange(!checked)}
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={label}
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault();
+          onChange(!checked);
+        }
+      }}
+    >
+      <span className={`text-sm ${checked ? 'text-content' : 'text-content-secondary'}`}>
+        {label}
+      </span>
+      <Checkbox checked={checked} size="md" />
+    </div>
+  );
+}

@@ -1,0 +1,57 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { BottomNavBar } from './BottomNavBar';
+import { resetAllStores } from '@/test/testUtils';
+import { useMobileStore } from '@/core/store/mobile';
+
+vi.mock('@/i18n', () => ({
+  useTranslation: () => (key: string) => {
+    const translations: Record<string, string> = {
+      'common.layers': 'Layers',
+      'mobile.nav.bin': 'Bin',
+      'common.categories': 'Categories',
+      'mobile.nav.list': 'List',
+    };
+    return translations[key] || key;
+  },
+}));
+
+describe('BottomNavBar', () => {
+  beforeEach(() => {
+    resetAllStores();
+    vi.clearAllMocks();
+  });
+
+  it('renders without crashing', () => {
+    render(<BottomNavBar />);
+  });
+
+  it('names each item by the text it shows', () => {
+    render(<BottomNavBar />);
+    const items = screen.getAllByRole('button');
+    expect(items).toHaveLength(4);
+    for (const item of items) expect(item).toHaveAccessibleName(item.textContent);
+  });
+
+  it('toggles mobile panel when nav item clicked', () => {
+    render(<BottomNavBar />);
+    const layersButton = screen.getByText('Layers').closest('button');
+    if (layersButton) {
+      fireEvent.click(layersButton);
+      expect(useMobileStore.getState().activeMobilePanel).toBe('layers');
+    }
+  });
+
+  it('marks active panel with aria-pressed', () => {
+    useMobileStore.setState({ activeMobilePanel: 'layers' });
+    render(<BottomNavBar />);
+    const layersButton = screen.getByText('Layers').closest('button');
+    expect(layersButton).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('has data-bottom-nav attribute', () => {
+    const { container } = render(<BottomNavBar />);
+    expect(container.querySelector('[data-bottom-nav]')).toBeInTheDocument();
+  });
+});

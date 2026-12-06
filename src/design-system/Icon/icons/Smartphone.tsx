@@ -1,0 +1,14 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { forwardRef } from 'react';
+import { Icon, type IconProps } from '../Icon';
+
+export type SmartphoneIconProps = Omit<IconProps, 'children'>;
+
+export const SmartphoneIcon = forwardRef<SVGSVGElement, SmartphoneIconProps>((props, ref) => (
+  <Icon ref={ref} {...props}>
+    <rect x="6" y="2" width="12" height="20" rx="2" />
+    <path d="M11 18h2" />
+  </Icon>
+));
+
+SmartphoneIcon.displayName = 'SmartphoneIcon';

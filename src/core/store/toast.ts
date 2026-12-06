@@ -1,0 +1,104 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { create } from 'zustand';
+
+export type ToastType = 'success' | 'error' | 'info';
+
+export interface ToastAction {
+  label: string;
+  onClick: () => void | Promise<void>;
+}
+
+export interface Toast {
+  id: string;
+  message: string;
+  type: ToastType;
+  duration: number; // in ms, 0 = no auto-dismiss
+  createdAt: number;
+  action?: ToastAction;
+  /**
+   * Optional second action shown next to the primary action. Used by
+   * surfaces that need both a recover (e.g. Retry) and an escalate
+   * (e.g. Report issue) affordance. Renders only when `action` is also set.
+   */
+  secondaryAction?: ToastAction;
+  /** A new toast with the same key replaces this one instead of stacking. */
+  key?: string;
+}
+
+interface AddToastOptions {
+  message: string;
+  type: ToastType;
+  duration?: number;
+  action?: ToastAction;
+  secondaryAction?: ToastAction;
+  key?: string;
+}
+
+interface ToastState {
+  toasts: Toast[];
+  /**
+   * Add a toast notification.
+   * @param options - Toast options object OR legacy (message, type, duration) args
+   */
+  addToast: ((options: AddToastOptions) => void) &
+    ((message: string, type: ToastType, duration?: number) => void);
+  removeToast: (id: string) => void;
+}
+
+const DEFAULT_DURATION = 5000;
+const MAX_TOASTS = 3;
+
+export const INITIAL_TOAST_STATE = {
+  toasts: [] as Toast[],
+} as const;
+
+/** Toast store — manages the notification queue displayed at the bottom of the screen. */
+export const useToastStore = create<ToastState>((set) => ({
+  ...INITIAL_TOAST_STATE,
+
+  addToast: (
+    messageOrOptions: string | AddToastOptions,
+    type?: ToastType,
+    duration: number = DEFAULT_DURATION
+  ) => {
+    // Support both new object API and legacy positional args
+    const options: AddToastOptions =
+      typeof messageOrOptions === 'string'
+        ? { message: messageOrOptions, type: type ?? 'info', duration }
+        : messageOrOptions;
+
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    const newToast: Toast = {
+      id,
+      message: options.message,
+      type: options.type,
+      duration: options.duration ?? DEFAULT_DURATION,
+      createdAt: Date.now(),
+      action: options.action,
+      secondaryAction: options.secondaryAction,
+      key: options.key,
+    };
+
+    set((state) => {
+      let updated = [
+        ...state.toasts.filter((toast) => newToast.key === undefined || toast.key !== newToast.key),
+        newToast,
+      ];
+
+      while (updated.length > MAX_TOASTS) {
+        // A toast with an action and no timeout waits on the user, and its
+        // action can hold work that nothing else keeps.
+        const dropped = updated.findIndex((toast) => toast.duration !== 0 || !toast.action);
+        updated = updated.filter((_, index) => index !== Math.max(dropped, 0));
+      }
+
+      return { toasts: updated };
+    });
+  },
+
+  removeToast: (id) => {
+    set((state) => ({
+      toasts: state.toasts.filter((t) => t.id !== id),
+    }));
+  },
+}));

@@ -1,0 +1,356 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import type { AskPhoto } from '@/agent/client/session';
+import { PHOTO_OUTLINE_LIMITS, photoScaleWrong, readPhotoOutlinesData } from '@/agent/contract';
+import type { KnownLength, PhotoScale, PhotoTool, ReadPhotoOutlinesData } from '@/agent/contract';
+import type { TracedOutline } from '@/agent/reader/cutoutNew';
+import { alignedOutline } from '@/agent/changes/pocketOutline';
+import { isOk } from '@/core/result';
+import { base64ToBytes } from '@/shared/generation/meshAsset';
+import { polygonArea } from '@/shared/utils/polygon';
+import { DEFAULT_CARD_SIZE } from '@/shared/scanReview/cardSize';
+import { cardOptions, toolSize, traceAll } from '@/shared/scanReview/scanFlow';
+import { useServerTrace } from '@/shared/scanReview/serverTraceConsent';
+import type { ServerTraceAnswer } from '@/shared/scanReview/serverTraceConsent';
+import { decodeImageToCanvas, imageDataFromCanvas, wideHoles } from '@/shared/scanTrace';
+import type {
+  ImageDataLike,
+  Point,
+  SceneReference,
+  SceneShape,
+  SceneTrace,
+  SceneTraceOptions,
+} from '@/shared/scanTrace';
+import { originalOf } from './askAiPhoto';
+import { keepPhotoOutlines } from './photoOutlineStore';
+import { sharpened, wakeServer } from './photoServerTrace';
+
+export interface TraceFrame {
+  readonly width: number;
+  readonly height: number;
+}
+
+// The tracer's own model loads on the first trace, and a stalled download must not hold the answer.
+const TRACE_LIMIT_MS = 60_000;
+// Room for the device's trace and then the GPU server's, which has its own limit.
+const READ_LIMIT_MS = 2 * TRACE_LIMIT_MS;
+
+// A speck of the trace, of a few pixels, is no tool that a pocket can hold.
+const MIN_SIDE_PX = 8;
+
+const FAILED: ReadPhotoOutlinesData = { photo: null, missing: 'failed' };
+const NO_TOOL: ReadPhotoOutlinesData = { photo: null, missing: 'noTool' };
+const UNKNOWN_TOOL: ReadPhotoOutlinesData = { photo: null, missing: 'unknownTool' };
+
+const percent = (value: number, of: number): number =>
+  Math.min(100, Math.max(0, Math.round((value / of) * 1000) / 10));
+
+function boxOf(points: readonly Point[], frame: TraceFrame): PhotoTool['box'] {
+  const xs = points.map((point) => point.x);
+  const ys = points.map((point) => point.y);
+  return [
+    percent(Math.min(...xs), frame.width),
+    percent(Math.min(...ys), frame.height),
+    percent(Math.max(...xs), frame.width),
+    percent(Math.max(...ys), frame.height),
+  ];
+}
+
+const tenth = (value: number): number => Math.round(value * 10) / 10;
+const withinMm = (value: number): number => Math.min(PHOTO_OUTLINE_LIMITS.SIZE_MM, tenth(value));
+
+function scaleOf(reference: SceneReference | null, frame: TraceFrame): PhotoScale | null {
+  if (reference === null) return null;
+  switch (reference.kind) {
+    case 'card':
+      return {
+        kind: 'card',
+        box: boxOf(reference.card.corners, frame),
+        area: percent(polygonArea(reference.card.corners), frame.width * frame.height),
+      };
+    case 'paper': {
+      const { corners, widthMm, heightMm } = reference.paper;
+      return {
+        kind: 'paper',
+        box: boxOf(corners, frame),
+        paperMm: [withinMm(Math.max(widthMm, heightMm)), withinMm(Math.min(widthMm, heightMm))],
+      };
+    }
+    default:
+      return { kind: reference.kind };
+  }
+}
+
+interface Sized {
+  readonly shape: SceneShape;
+  readonly pixels: { long: number; short: number };
+  readonly real: { long: number; short: number } | null;
+}
+
+function sizedShapes(scene: SceneTrace): Sized[] {
+  const scaled = scene.units === 'mm';
+  return scene.shapes.flatMap((shape) => {
+    const pixels = toolSize(shape.imagePoints);
+    const real = scaled ? toolSize(shape.outputPoints) : null;
+    const tool = pixels !== null && pixels.long >= MIN_SIDE_PX && (!scaled || real !== null);
+    return tool ? [{ shape, pixels, real }] : [];
+  });
+}
+
+const idOf = (index: number): string => `t${index + 1}`;
+
+function outlinesBy(
+  scene: SceneTrace,
+  pointsOf: (shape: SceneShape) => readonly Point[],
+  units: TracedOutline['units']
+): Map<string, TracedOutline> {
+  const shown = sizedShapes(scene).slice(0, PHOTO_OUTLINE_LIMITS.TOOLS);
+  return new Map(
+    shown.flatMap(({ shape }, index) => {
+      const outline = alignedOutline(pointsOf(shape), units);
+      return outline === null ? [] : [[idOf(index), outline] as const];
+    })
+  );
+}
+
+export function pocketOutlines(scene: SceneTrace): Map<string, TracedOutline> {
+  return outlinesBy(scene, (shape) => shape.outputPoints, scene.units);
+}
+
+function givenOutlines(scene: SceneTrace, mmPerPx: number): Map<string, TracedOutline> {
+  return outlinesBy(
+    scene,
+    (shape) => shape.imagePoints.map(({ x, y }) => ({ x: x * mmPerPx, y: y * mmPerPx })),
+    'mm'
+  );
+}
+
+export function outlinesOf(
+  scene: SceneTrace,
+  frame: TraceFrame,
+  key?: string
+): ReadPhotoOutlinesData {
+  const sized = sizedShapes(scene);
+  if (sized.length === 0) return NO_TOOL;
+  const data = readPhotoOutlinesData.safeParse({
+    photo: {
+      widthPx: Math.round(frame.width),
+      heightPx: Math.round(frame.height),
+      ...(key === undefined ? {} : { key }),
+      scale: scaleOf(scene.reference, frame),
+      tools: sized.slice(0, PHOTO_OUTLINE_LIMITS.TOOLS).map(({ shape, pixels, real }, index) => ({
+        id: idOf(index),
+        longPx: Math.round(pixels.long),
+        shortPx: Math.round(pixels.short),
+        ...(real === null ? {} : { longMm: withinMm(real.long), shortMm: withinMm(real.short) }),
+        box: boxOf(shape.imagePoints, frame),
+        holes: Math.min(PHOTO_OUTLINE_LIMITS.HOLES, wideHoles(shape, scene.units).length),
+        ...(shape.offSheet ? { cutAtSheet: true } : {}),
+      })),
+      found: Math.min(PHOTO_OUTLINE_LIMITS.FOUND, sized.length),
+    },
+  });
+  return data.success ? data.data : FAILED;
+}
+
+// A read that calls its scale wrong gives px sizes, so its outlines are the photo's own pixels:
+// the wrong scale's frame can warp them, and a pocket from them needs the real length too.
+function keptOutlines(
+  data: ReadPhotoOutlinesData,
+  scene: SceneTrace,
+  outlines: Map<string, TracedOutline>
+): Map<string, TracedOutline> {
+  if (!photoScaleWrong(data.photo)) return outlines;
+  return outlinesBy(scene, (shape) => shape.imagePoints, 'px');
+}
+
+interface Traced {
+  readonly data: ReadPhotoOutlinesData;
+  readonly outlines: ReadonlyMap<string, TracedOutline>;
+  readonly scene: SceneTrace | null;
+}
+
+const untraced = (data: ReadPhotoOutlinesData): Traced => ({
+  data,
+  outlines: new Map(),
+  scene: null,
+});
+
+export function photoKey(data: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < data.length; index++) {
+    hash = Math.imul(hash ^ data.charCodeAt(index), 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0').slice(0, 6);
+}
+
+async function canvasOf(photo: AskPhoto): Promise<HTMLCanvasElement> {
+  const sent = new Blob([new Uint8Array(base64ToBytes(photo.data))], { type: 'image/jpeg' });
+  const original = originalOf(photo);
+  if (original === undefined) return decodeImageToCanvas(sent);
+  // The GPU server traces the file that the canvas came from, so the file at its full size goes first.
+  return decodeImageToCanvas(original).catch(() => decodeImageToCanvas(sent));
+}
+
+function within<T, L>(work: Promise<T>, ms: number, late: L): Promise<T | L> {
+  let limit: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work,
+    new Promise<L>((resolve) => {
+      limit = setTimeout(() => resolve(late), ms);
+    }),
+  ]).finally(() => clearTimeout(limit));
+}
+
+type DeviceScene = SceneTrace | null | 'failed';
+
+// Stop cannot end the device's trace, so a later read joins the one that runs, also past an earlier read's time limit.
+const devices = new WeakMap<AskPhoto, Promise<DeviceScene>>();
+
+/** The scene of the device's own tracer: null for no tool, 'failed' when it gave no answer in this read's time. */
+function onDevice(
+  photo: AskPhoto,
+  canvas: HTMLCanvasElement,
+  image: ImageDataLike,
+  options: SceneTraceOptions
+): Promise<DeviceScene> {
+  let scene = devices.get(photo);
+  if (scene === undefined) {
+    const started = traceAll(canvas, image, options).then(
+      (traced) => (isOk(traced) ? traced.value.scene : null),
+      () => 'failed' as const
+    );
+    devices.set(photo, started);
+    void started.then(() => {
+      if (devices.get(photo) === started) devices.delete(photo);
+    });
+    scene = started;
+  }
+  return within(scene, TRACE_LIMIT_MS, 'failed' as const);
+}
+
+async function trace(photo: AskPhoto, gone?: AbortSignal): Promise<Traced> {
+  wakeServer();
+  const canvas = await canvasOf(photo);
+  const image = imageDataFromCanvas(canvas);
+  const options = cardOptions(DEFAULT_CARD_SIZE);
+  const device = await onDevice(photo, canvas, image, options);
+  const { scene, server } = await sharpened(
+    canvas,
+    image,
+    device === 'failed' ? null : device,
+    options,
+    gone
+  );
+  const use = server === undefined ? {} : { server };
+  if (scene === null) {
+    return untraced({ ...(device === 'failed' && server !== 'noTool' ? FAILED : NO_TOOL), ...use });
+  }
+  const outlines = pocketOutlines(scene);
+  // The two tracers number their outlines apart, so each trace of one photo has its own key.
+  const named = server === 'used' ? `${photo.data}:server` : photo.data;
+  const data = outlinesOf(scene, canvas, outlines.size > 0 ? photoKey(named) : undefined);
+  return { data: { ...data, ...use }, outlines: keptOutlines(data, scene, outlines), scene };
+}
+
+interface Reading {
+  /** The reader's answer for the GPU server at the trace. A scan that the reader reviewed stands with each answer. */
+  readonly answer: ServerTraceAnswer | 'reviewed' | null;
+  readonly traced: Promise<Traced>;
+}
+
+// The model can read the outlines again in a later round, and the trace is slow.
+const traces = new WeakMap<AskPhoto, Reading>();
+
+function scaledBy({ data, scene }: Traced, known: KnownLength): ReadPhotoOutlinesData {
+  const traced = data.photo;
+  if (traced === null) return data;
+  const named = traced.tools.find((one) => one.id === known.tool && one.longPx > 0);
+  if (named === undefined) return UNKNOWN_TOOL;
+  const mmPerPx = known.longMm / named.longPx;
+  const outlines = scene === null ? new Map() : givenOutlines(scene, mmPerPx);
+  const { key: _photoKey, ...rest } = traced;
+  const key =
+    traced.key === undefined || outlines.size === 0
+      ? undefined
+      : photoKey(`${traced.key}:given:${known.tool}:${known.longMm}`);
+  if (key !== undefined) keepPhotoOutlines(key, outlines);
+  const scaled = readPhotoOutlinesData.safeParse({
+    ...data,
+    photo: {
+      ...rest,
+      ...(key === undefined ? {} : { key }),
+      scale: { kind: 'given', tool: known.tool, longMm: known.longMm },
+      tools: traced.tools.map((one) => ({
+        ...one,
+        longMm: withinMm(one.longPx * mmPerPx),
+        shortMm: withinMm(one.shortPx * mmPerPx),
+      })),
+    },
+  });
+  return scaled.success ? scaled.data : FAILED;
+}
+
+/**
+ * `gone` fires when the photo leaves the chat, or when Stop or a new question
+ * ends the read. The photo then stays off the GPU server, and a later read
+ * traces it again.
+ */
+export async function readPhotoOutlines(
+  photo: AskPhoto | null,
+  gone?: AbortSignal,
+  known?: KnownLength
+): Promise<ReadPhotoOutlinesData> {
+  if (photo === null) return { photo: null, missing: 'noPhoto' };
+  const { answer } = useServerTrace.getState();
+  let reading = traces.get(photo);
+  // A reader who changed the answer for the GPU server gets a trace by the new answer.
+  if (reading === undefined || (reading.answer !== 'reviewed' && reading.answer !== answer)) {
+    const traced = within(
+      trace(photo, gone).catch(() => untraced(FAILED)),
+      READ_LIMIT_MS,
+      untraced(FAILED)
+    );
+    const started: Reading = { answer, traced };
+    traces.set(photo, started);
+    // A cut trace holds only what the device found, so no later read joins or keeps it.
+    const drop = (): void => {
+      if (traces.get(photo) === started) traces.delete(photo);
+    };
+    gone?.addEventListener('abort', drop, { once: true });
+    if (gone?.aborted) drop();
+    // Only a trace with tools stays. The tracer also finds no tool when its model did not load, and the next read can mend that.
+    void started.traced.then(({ data }) => {
+      gone?.removeEventListener('abort', drop);
+      if (data.photo === null) drop();
+    });
+    reading = started;
+  }
+  const traced = await reading.traced;
+  const { data, outlines } = traced;
+  // Each read keeps the outlines again, so a pocket can name them when newer photos pushed them out.
+  if (data.photo?.key !== undefined) keepPhotoOutlines(data.photo.key, outlines);
+  return known === undefined ? data : scaledBy(traced, known);
+}
+
+/**
+ * Gives the photo of a scan the trace that the reader left in the scan review, so no tracer runs
+ * for it. A scan with no tool to keep leaves the photo to the tracers.
+ */
+export function keepScanTrace(photo: AskPhoto, scene: SceneTrace, frame: TraceFrame): void {
+  const outlines = pocketOutlines(scene);
+  // Two reviews of one photo can keep other tools, and a card names its outlines by this key.
+  const kept = scene.shapes
+    .map((shape) =>
+      shape.outputPoints.map(({ x, y }) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
+    )
+    .join('|');
+  const key = outlines.size > 0 ? photoKey(`${photo.data}:scan:${kept}`) : undefined;
+  const data = outlinesOf(scene, frame, key);
+  if (data.photo === null) return;
+  const traced = Promise.resolve({
+    data: { ...data, reviewed: true as const },
+    outlines: keptOutlines(data, scene, outlines),
+    scene,
+  });
+  traces.set(photo, { answer: 'reviewed', traced });
+}
